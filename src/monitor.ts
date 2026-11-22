@@ -19,6 +19,23 @@ const SSE_HEARTBEAT_MS = 15_000;
 const MAX_HYDRATE_KPI_BYTES = 25 * 1024 * 1024;
 const MAX_KPI_ENTRIES = 50_000;
 
+const PREVIOUS_VERSION = "1.5.1";
+const CURRENT_KPI_WINDOW = `v${MCP_SERVER_VERSION}`;
+const BASELINE_KPI_WINDOW = `v${PREVIOUS_VERSION}`;
+
+// Mantem as versoes selecionaveis mesmo quando o arquivo de auditoria esta vazio.
+const historicalKpiPeriods = new Map([
+  [PREVIOUS_VERSION, "20/nov–22/nov"],
+  ["1.5.0", "16/nov–20/nov"],
+  ["1.4.9", "13/nov–16/nov"],
+  ["1.4.8", "12/nov–13/nov"],
+  ["1.4.7", "11/nov–12/nov"],
+  ["1.4.6", "08/nov–10/nov"],
+  ["1.4.5", "06/nov–08/nov"],
+  ["1.4.4", "25/out–06/nov"],
+  ["1.4.3", "20/out–25/out"],
+]);
+
 const DEPLOY_TS_V143 = Date.parse("2026-10-20T09:57:00.000Z");
 const DEPLOY_TS_V144 = Date.parse("2026-10-25T16:59:55.000Z");
 const DEPLOY_TS_V145 = Date.parse("2026-11-06T16:32:54.000Z");
@@ -361,33 +378,11 @@ const NATIVE_READ_SEARCH_TOOLS = new Set([
 ]);
 
 function filterKpiEntriesByWindow(entries: KpiCallEntry[], windowKey: string, nowMs = Date.now()): { list: KpiCallEntry[]; label: string } {
-  const norm = (windowKey || `v${MCP_SERVER_VERSION}`).trim();
-  if (norm === "v1.5.1" || norm === "1.5.1") {
-    return { list: entries.filter((e) => e.version === "1.5.1"), label: "Versao v1.5.1 (Atual)" };
-  }
-  if (norm === "v1.5.0" || norm === "1.5.0") {
-    return { list: entries.filter((e) => e.version === "1.5.0"), label: "Versao v1.5.0 (16/nov–18/nov)" };
-  }
-  if (norm === "v1.4.9" || norm === "1.4.9") {
-    return { list: entries.filter((e) => e.version === "1.4.9"), label: "Versao v1.4.9 (13/nov–16/nov)" };
-  }
-  if (norm === "v1.4.8" || norm === "1.4.8") {
-    return { list: entries.filter((e) => e.version === "1.4.8"), label: "Versao v1.4.8 (12/nov–13/nov)" };
-  }
-  if (norm === "v1.4.7" || norm === "1.4.7") {
-    return { list: entries.filter((e) => e.version === "1.4.7"), label: "Versao v1.4.7 (11/nov–12/nov)" };
-  }
-  if (norm === "v1.4.6" || norm === "1.4.6") {
-    return { list: entries.filter((e) => e.version === "1.4.6"), label: "Versao v1.4.6 (08/nov–10/nov)" };
-  }
-  if (norm === "v1.4.5" || norm === "1.4.5") {
-    return { list: entries.filter((e) => e.version === "1.4.5"), label: "Versao v1.4.5 (06/nov–08/nov)" };
-  }
-  if (norm === "v1.4.4" || norm === "1.4.4") {
-    return { list: entries.filter((e) => e.version === "1.4.4"), label: "Versao v1.4.4 (25/out–06/nov)" };
-  }
-  if (norm === "v1.4.3" || norm === "1.4.3") {
-    return { list: entries.filter((e) => e.version === "1.4.3"), label: "Versao v1.4.3 (20/out–25/out)" };
+  const norm = (windowKey || CURRENT_KPI_WINDOW).trim();
+  const version = norm.replace(/^v/i, "");
+  const period = historicalKpiPeriods.get(version);
+  if (period) {
+    return { list: entries.filter((e) => e.version === version), label: `Versao v${version} (${period})` };
   }
   if (norm === "pre-1.4.3") {
     return { list: entries.filter((e) => e.version === "pre-1.4.3"), label: "Versoes pre-1.4.3" };
@@ -406,7 +401,7 @@ function filterKpiEntriesByWindow(entries: KpiCallEntry[], windowKey: string, no
   if (norm === "all") {
     return { list: entries, label: "Todo o historico" };
   }
-  return { list: entries.filter((e) => e.version === "1.5.1"), label: "Versao v1.5.1 (Atual)" };
+  return { list: entries.filter((e) => e.version === MCP_SERVER_VERSION), label: `Versao ${CURRENT_KPI_WINDOW} (Atual)` };
 }
 
 function computeKpiWindowMetrics(entries: KpiCallEntry[], windowKey: string, windowLabel: string): KpiWindowMetrics {
@@ -570,10 +565,11 @@ function computeKpiWindowMetrics(entries: KpiCallEntry[], windowKey: string, win
       for (let j = i + 1; j <= maxLookahead; j += 1) {
         const next = entries[j];
         if (next.tsMs - e.tsMs > 10 * 60_000) break;
-        const sameContext =
-          (next.sessionId ?? null) === (e.sessionId ?? null) &&
-          (next.clientId ?? null) === (e.clientId ?? null);
-        if (!sameContext) continue;
+        if (next.clientId !== e.clientId) continue;
+        const sameSession = next.sessionId === e.sessionId;
+        // Alguns clientes inicializam uma sessao MCP por chamada. Entre sessoes,
+        // so correlacionamos o mesmo cliente identificado e o mesmo caminho.
+        if (!sameSession && !e.clientId) continue;
         if (next.tool === "read_file" && next.targetPath === e.targetPath) {
           usedReadOnTarget = true;
         } else if (next.tool === "read_files" && next.targetPaths?.includes(e.targetPath)) {
@@ -584,7 +580,7 @@ function computeKpiWindowMetrics(entries: KpiCallEntry[], windowKey: string, win
             next.targetPath && next.targetPath.includes("/")
               ? next.targetPath.slice(0, next.targetPath.lastIndexOf("/"))
               : "";
-          const typoSiblingRecovery = e.errorKind === "enoent" && Boolean(errParentDir) && nextParentDir === errParentDir;
+          const typoSiblingRecovery = sameSession && e.errorKind === "enoent" && Boolean(errParentDir) && nextParentDir === errParentDir;
           if ((sameTarget || typoSiblingRecovery) && !next.isError) {
             if (!usedReadOnTarget) selfHealedWithoutRead += 1;
             else recoveredWithRead += 1;
@@ -885,9 +881,9 @@ export class McpMonitor {
   }
 
   private getCachedWindowMetrics(windowKey: string, nowMs: number): KpiWindowMetrics {
-    const isHistoricalStaticVersion =
-      /^v?1\.(?:4\.[3-9]|5\.0)$|^pre-1\.4\.3$/i.test(windowKey.trim()) &&
-      windowKey.trim().replace(/^v/i, "") !== MCP_SERVER_VERSION;
+    const version = windowKey.trim().replace(/^v/i, "");
+    const isHistoricalStaticVersion = this.hydrationStatus === "ready" &&
+      (historicalKpiPeriods.has(version) || version === "pre-1.4.3");
     const cached = this.kpiWindowCache.get(windowKey);
     if (
       cached &&
@@ -955,6 +951,13 @@ export class McpMonitor {
           if (kpiEntry) {
             this.pushKpiEntry(kpiEntry);
             this.hydratedAuditEntries += 1;
+            if (kpiEntry.version === MCP_SERVER_VERSION) {
+              this.totalTransactionsSeen += 1;
+              this.totalToolCallsSeen += 1;
+              this.completedToolCallsCount += 1;
+              this.totalDurationMs += kpiEntry.durationMs;
+              if (kpiEntry.isError) this.totalErrorsSeen += 1;
+            }
           }
 
           if (i >= recentStartIndex) {
@@ -982,10 +985,6 @@ export class McpMonitor {
               error: typeof parsed.error === "string" ? parsed.error : undefined,
             };
             this.pushTransaction(record, false);
-            this.totalToolCallsSeen += 1;
-            this.completedToolCallsCount += 1;
-            this.totalDurationMs += durationMs;
-            if (isErr) this.totalErrorsSeen += 1;
           }
         } catch {
           // Ignora linhas malformadas no historico.
@@ -994,6 +993,7 @@ export class McpMonitor {
     } catch {
       // Arquivo ainda nao existe; ignora.
     } finally {
+      this.kpiWindowCache.clear();
       this.hydrationStatus = "ready";
     }
   }
@@ -1001,12 +1001,12 @@ export class McpMonitor {
   private pushTransaction(record: TransactionRecord, broadcast = true): void {
     this.transactions.push(record);
     this.transactionsById.set(record.id, record);
-    this.totalTransactionsSeen += 1;
     while (this.transactions.length > this.maxTransactions) {
       const removed = this.transactions.shift();
       if (removed) this.transactionsById.delete(removed.id);
     }
     if (broadcast) {
+      this.totalTransactionsSeen += 1;
       this.broadcast("transaction", { action: "create", transaction: record, stats: this.getStats() });
     }
   }
@@ -1245,24 +1245,15 @@ export class McpMonitor {
     };
   }
 
-  getKpiReport(windowKey = `v${MCP_SERVER_VERSION}`, compareKey = "v1.5.0"): KpiComparisonReport {
+  getKpiReport(windowKey = CURRENT_KPI_WINDOW, compareKey = BASELINE_KPI_WINDOW): KpiComparisonReport {
     const nowMs = Date.now();
     let versionCounts: Record<string, number>;
     if (this.kpiVersionCountsCache && this.kpiVersionCountsCache.seq === this.kpiMutationSeq) {
       versionCounts = { ...this.kpiVersionCountsCache.counts };
     } else {
-      versionCounts = {
-        [MCP_SERVER_VERSION]: 0,
-        "1.5.0": 0,
-        "1.4.9": 0,
-        "1.4.8": 0,
-        "1.4.7": 0,
-        "1.4.6": 0,
-        "1.4.5": 0,
-        "1.4.4": 0,
-        "1.4.3": 0,
-        "pre-1.4.3": 0,
-      };
+      versionCounts = Object.fromEntries(
+        [MCP_SERVER_VERSION, ...historicalKpiPeriods.keys(), "pre-1.4.3"].map((version) => [version, 0]),
+      );
       for (const e of this.kpiEntries) {
         versionCounts[e.version] = (versionCounts[e.version] ?? 0) + 1;
       }
@@ -1316,7 +1307,7 @@ export class McpMonitor {
       sessions,
       // Mais recentes primeiro na listagem inicial.
       transactions: [...this.transactions].reverse(),
-      kpis: this.getKpiReport(`v${MCP_SERVER_VERSION}`, "v1.5.0"),
+      kpis: this.getKpiReport(),
     };
   }
 
@@ -1342,8 +1333,8 @@ export class McpMonitor {
 
     router.get("/logs/kpis", (req: Request, res: Response) => {
       res.setHeader("Cache-Control", "no-store");
-      const windowKey = typeof req.query.window === "string" ? req.query.window : "v1.5.1";
-      const compareKey = typeof req.query.compare === "string" ? req.query.compare : "v1.5.0";
+      const windowKey = typeof req.query.window === "string" ? req.query.window : undefined;
+      const compareKey = typeof req.query.compare === "string" ? req.query.compare : undefined;
       res.json(this.getKpiReport(windowKey, compareKey));
     });
 
@@ -2051,15 +2042,15 @@ function renderLogsDashboardHtml(): string {
       <div id="kpi-inflight" class="kpi-value" style="color:var(--accent)">0</div>
     </div>
     <div class="kpi">
-      <div class="kpi-label">Total Tool Calls</div>
+      <div class="kpi-label">Total Tool Calls (${CURRENT_KPI_WINDOW})</div>
       <div id="kpi-calls" class="kpi-value">0</div>
     </div>
     <div class="kpi">
-      <div class="kpi-label">Erros / Falhas</div>
+      <div class="kpi-label">Erros / Falhas (${CURRENT_KPI_WINDOW})</div>
       <div id="kpi-errors" class="kpi-value" style="color:var(--err)">0</div>
     </div>
     <div class="kpi">
-      <div class="kpi-label">Latencia Media</div>
+      <div class="kpi-label">Latencia Media (${CURRENT_KPI_WINDOW})</div>
       <div id="kpi-latency" class="kpi-value">0 ms</div>
     </div>
   </section>
@@ -2341,15 +2332,8 @@ function renderLogsDashboardHtml(): string {
       <div class="filter-controls">
         <label class="muted" style="font-size:12px;font-weight:600;text-transform:uppercase;">Janela / Versao:</label>
         <select id="kpi-window-select">
-          <option value="v1.5.1" selected>Versao Atual (v1.5.1)</option>
-          <option value="v1.5.0">Versao v1.5.0 (16/nov–18/nov)</option>
-          <option value="v1.4.9">Versao v1.4.9 (13/nov–16/nov)</option>
-          <option value="v1.4.8">Versao v1.4.8 (12/nov–13/nov)</option>
-          <option value="v1.4.7">Versao v1.4.7 (11/nov–12/nov)</option>
-          <option value="v1.4.6">Versao v1.4.6 (08/nov–10/nov)</option>
-          <option value="v1.4.5">Versao v1.4.5 (06/nov–08/nov)</option>
-          <option value="v1.4.4">Versao v1.4.4 (25/out–06/nov)</option>
-          <option value="v1.4.3">Versao v1.4.3 (20/out–25/out)</option>
+          <option value="${CURRENT_KPI_WINDOW}" selected>Versao Atual (${CURRENT_KPI_WINDOW})</option>
+          ${Array.from(historicalKpiPeriods, ([v, period]) => `<option value="v${v}">Versao v${v} (${period})</option>`).join("\n")}
           <option value="last_24h">Ultimas 24 horas</option>
           <option value="last_7d">Ultimos 7 dias</option>
           <option value="last_1500">Ultimas 1.500 chamadas</option>
@@ -2358,14 +2342,7 @@ function renderLogsDashboardHtml(): string {
 
         <label class="muted" style="font-size:12px;font-weight:600;text-transform:uppercase;margin-left:8px;">Comparar com:</label>
         <select id="kpi-compare-select">
-          <option value="v1.5.0" selected>Baseline v1.5.0</option>
-          <option value="v1.4.9">Baseline v1.4.9</option>
-          <option value="v1.4.8">Baseline v1.4.8</option>
-          <option value="v1.4.7">Baseline v1.4.7</option>
-          <option value="v1.4.6">Baseline v1.4.6</option>
-          <option value="v1.4.5">Baseline v1.4.5</option>
-          <option value="v1.4.4">Baseline v1.4.4</option>
-          <option value="v1.4.3">Baseline v1.4.3</option>
+          ${Array.from(historicalKpiPeriods.keys(), (v) => `<option value="v${v}"${v === PREVIOUS_VERSION ? " selected" : ""}>Baseline v${v}</option>`).join("\n")}
           <option value="all">Media Historica (Tudo)</option>
           <option value="none">Sem comparacao</option>
         </select>
@@ -2493,6 +2470,9 @@ function renderLogsDashboardHtml(): string {
     stats: {},
     kpiReport: null,
     lastKpiFetchMs: 0,
+    pendingKpiRequest: null,
+    sessionExpired: false,
+    stream: null,
   };
 
   const defaultAlertCfg = {
@@ -3322,7 +3302,7 @@ function renderLogsDashboardHtml(): string {
         ? 'histórico pronto (' + (report.hydratedAuditEntries || 0) + ' registros)'
         : 'histórico não iniciado';
     el('kpi-version-counts').textContent =
-      'v1.5.1: ' + (vc['1.5.1'] || 0) + ' | v1.5.0: ' + (vc['1.5.0'] || 0) + ' | v1.4.9: ' + (vc['1.4.9'] || 0) + ' | v1.4.8: ' + (vc['1.4.8'] || 0) + ' | v1.4.7: ' + (vc['1.4.7'] || 0) + ' | v1.4.6: ' + (vc['1.4.6'] || 0) + ' | v1.4.5: ' + (vc['1.4.5'] || 0) + ' | v1.4.4: ' + (vc['1.4.4'] || 0) + ' | v1.4.3: ' + (vc['1.4.3'] || 0) + ' | pre-1.4.3: ' + (vc['pre-1.4.3'] || 0) + ' • ' + hydrationLabel;
+      Object.entries(vc).map(([v, count]) => (v.startsWith('pre-') ? v : 'v' + v) + ': ' + count).join(' | ') + ' • ' + hydrationLabel;
 
     const sr = c.sampleReadiness;
     const rBadge = el('kpi-readiness-badge');
@@ -3413,7 +3393,7 @@ function renderLogsDashboardHtml(): string {
         delta: b ? renderDeltaBadge(c.editing.firstPassSuccessPct, b.editing.firstPassSuccessPct, ' p.p.', true) : '',
         rows: [
           ['Edicoes (multi_edit / edit_file)', c.editing.totalEdits + ' (' + c.editing.multiEditFileCalls + ' / ' + c.editing.editFileCalls + ') • ' + c.editing.editErrors + ' falha(s)'],
-          ['Auto-recuperacao s/ read_file (Self-Heal)', c.editing.selfHealRatePct + '% (' + c.editing.selfHealedWithoutRead + '/' + c.editing.recoverableErrors + ') | Total: ' + c.editing.totalRecoveryRatePct + '%'],
+          ['Retomada estimada sem releitura', c.editing.selfHealRatePct + '% (' + c.editing.selfHealedWithoutRead + '/' + c.editing.recoverableErrors + ') | Total: ' + c.editing.totalRecoveryRatePct + '%'],
           ['Causas (colisao / ausente / ENOENT)', c.editing.causes.multipleOccurrences + ' / ' + c.editing.causes.missingOldString + ' / ' + c.editing.causes.enoent],
         ],
       },
@@ -3549,16 +3529,30 @@ function renderLogsDashboardHtml(): string {
     }
   }
 
-  function fetchKpis() {
-    const win = el('kpi-window-select').value || 'v1.5.1';
-    const cmp = el('kpi-compare-select').value || 'v1.5.0';
+  async function fetchKpis() {
+    const win = el('kpi-window-select').value || '${CURRENT_KPI_WINDOW}';
+    const cmp = el('kpi-compare-select').value || '${BASELINE_KPI_WINDOW}';
+    const url = '/logs/kpis?window=' + encodeURIComponent(win) + '&compare=' + encodeURIComponent(cmp);
+    if (state.sessionExpired || state.pendingKpiRequest?.url === url) return;
+    state.pendingKpiRequest?.controller.abort();
+    const controller = new AbortController();
+    state.pendingKpiRequest = { url, controller };
     state.lastKpiFetchMs = Date.now();
-    fetch('/logs/kpis?window=' + encodeURIComponent(win) + '&compare=' + encodeURIComponent(cmp))
-      .then((r) => r.ok ? r.json() : null)
-      .then((data) => {
-        if (data) renderKpiReport(data);
-      })
-      .catch(() => {});
+    try {
+      const response = await fetch(url, { signal: controller.signal });
+      if (response.status === 401 && !state.sessionExpired) {
+        state.sessionExpired = true;
+        state.stream?.close();
+        location.replace('/logs/login?expired=1');
+      } else if (response.ok) {
+        const report = await response.json();
+        if (!state.sessionExpired && !controller.signal.aborted) renderKpiReport(report);
+      }
+    } catch {
+      // Uma falha de rede permite nova tentativa na proxima atualizacao.
+    } finally {
+      if (state.pendingKpiRequest?.controller === controller) state.pendingKpiRequest = null;
+    }
   }
 
   el('kpi-window-select').addEventListener('change', fetchKpis);
@@ -3570,6 +3564,7 @@ function renderLogsDashboardHtml(): string {
 
   function connectSse() {
     const es = new EventSource('/logs/stream');
+    state.stream = es;
     const dot = el('live-dot');
     const status = el('conn-status');
 
@@ -3581,6 +3576,8 @@ function renderLogsDashboardHtml(): string {
     es.onerror = () => {
       dot.classList.add('disconnected');
       status.textContent = 'Reconectando ao stream...';
+      // EventSource oculta o status HTTP; a consulta confirma se o login expirou.
+      fetchKpis();
     };
 
     es.addEventListener('snapshot', (ev) => {
@@ -3646,7 +3643,7 @@ function renderLogsDashboardHtml(): string {
       tickWatchdog();
       if (!state.paused) {
         renderTransactions();
-        if (tx && tx.status !== 'running' && (state.activeTab === 'kpis' || Date.now() - state.lastKpiFetchMs > 5000)) {
+        if (tx?.category === 'tool_call' && tx.status !== 'running' && (state.activeTab === 'kpis' || Date.now() - state.lastKpiFetchMs > 5000)) {
           fetchKpis();
         }
       }

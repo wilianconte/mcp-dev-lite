@@ -118,6 +118,15 @@ function buildServer(context: AuditRequestContext = {}): McpServer {
 
 const app = express();
 app.disable("x-powered-by");
+app.use((_req, res, next) => {
+  res.setHeader("X-Robots-Tag", "noindex");
+  next();
+});
+
+app.get("/robots.txt", (_req, res) => {
+  // O login publico precisa ser rastreavel para o buscador ler o noindex.
+  res.type("text/plain").send("User-agent: *\nDisallow: /logs/\nAllow: /logs/login\nDisallow: /mcp\n");
+});
 
 // Por padrao, confia apenas em proxies locais (ex.: cloudflared em 127.0.0.1).
 // Isso permite que req.ip reflita X-Forwarded-For sem aceitar spoofing de clientes remotos diretos.
@@ -317,9 +326,10 @@ async function requireMonitorAuth(req: Request, res: Response, next: NextFunctio
 }
 
 const monitorFormParser = express.urlencoded({ extended: false, limit: "8kb" });
-app.get("/logs/login", (_req: Request, res: Response) => {
+app.get("/logs/login", (req: Request, res: Response) => {
   res.setHeader("Cache-Control", "no-store");
-  res.status(200).type("html").send(renderMonitorLoginHtml());
+  const message = req.query.expired === "1" ? "Sua sessão expirou. Entre novamente para acessar o painel." : undefined;
+  res.status(200).type("html").send(renderMonitorLoginHtml(message));
 });
 
 app.post("/logs/login", monitorFormParser, (req: Request, res: Response) => {

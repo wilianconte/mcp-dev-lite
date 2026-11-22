@@ -1,0 +1,65 @@
+Orientações para a próxima iteração do MCP Dev Lite
+
+O repositório implementa o servidor MCP em src/server.ts, o painel /logs em
+src/monitor.ts e as ferramentas em src/tools.ts. Na VM, a unidade deste
+repositório é mcp-dev-lite-agent.service. Confira o WorkingDirectory antes
+de operar o serviço. O procedimento de publicação está em docs/OPERACAO.md.
+
+Ao revisar os logs
+
+- Consulte o journal da unidade para contar os HTTP 401 por método e rota.
+  O Express pode registrar /kpis e /stream relativos ao prefixo /logs.
+  Conte POST /mcp separadamente e registre se havia cabeçalho Authorization.
+- Use data/audit.jsonl e sua rotação .1 para avaliar chamadas que chegaram
+  às ferramentas. Informe versão, janela, fuso e denominador. Diferencie
+  exceções da ferramenta, código de saída do comando, timeout e job em curso.
+  Nos relatórios, use contagens agregadas e omita credenciais e argumentos.
+
+Painel e autenticação
+
+- Valide o fluxo em uma instância de teste. Com o painel autenticado e a aba
+  de KPIs aberta, remova o cookie no navegador e peça uma atualização. Espere
+  um único 401 dos KPIs, encerramento do stream e volta ao login com aviso.
+  Eventos de autenticação aparecem no histórico e não devem disparar KPIs.
+- Confira GET /robots.txt sem credenciais e X-Robots-Tag no login e nas
+  respostas protegidas. Teste a autenticação de /mcp por uma chamada real a
+  tools/list ou a uma ferramenta de leitura na instância de teste.
+
+Edições e métricas
+
+- Localize o arquivo com find_files ou search_code e leia o trecho atual com
+  read_file. Para consultar vários trechos ou arquivos, use read_files. Para
+  builds e suítes longas, use start_command e acompanhe o job_id retornado
+  com poll_command, passando next_offset na consulta seguinte.
+- Para um trecho, use edit_file. Para vários trechos do mesmo arquivo, use
+  multi_edit_file com contexto suficiente para identificar cada ocorrência.
+  Se um bloco falhar, releia a região e reenvie o lote completo. A ferramenta
+  só grava depois que todos os blocos passam.
+- Priorize lotes com quatro ou mais alterações nos testes. Inclua trechos
+  repetidos e um último bloco ausente. Confirme que o arquivo fica intacto
+  quando um bloco falha e verifique o conteúdo final após a nova tentativa.
+- O KPI de retomada é uma estimativa por tentativa com erro. Ele examina as
+  próximas 20 chamadas por até dez minutos. Entre sessões, exige o mesmo
+  cliente identificado e o mesmo caminho. Uma edição posterior bem-sucedida
+  pode ter outro objetivo. Ao relatar o indicador, diferencie os casos com
+  releitura dos casos sem releitura.
+
+Validação e publicação
+
+- Sempre que houver alteração no MCP, gere uma nova versão antes de publicar.
+  Para correções, incremente o patch em package.json e package-lock.json.
+  Faça a versão anterior ficar disponível como referência no painel.
+- Inicie em zero os contadores de log e a amostra de KPIs da nova versão.
+  Preserve audit.jsonl e audit.jsonl.1 com as versões originais dos eventos.
+  Ao reiniciar a mesma versão, restaure as chamadas já registradas para ela.
+- Confirme a versão em /health, no handshake MCP e na auditoria. Verifique
+  que /logs/kpis abre na versão nova e que a anterior mantém sua contagem.
+- Rode npm run typecheck, npm run lint, npm test e git diff --check.
+- Antes de reiniciar a unidade Lite, confira chamadas em andamento no painel
+  e os processos do cgroup. O systemd também pode encerrar processos filhos
+  que continuam trabalhando depois de a chamada MCP terminar.
+- Depois da publicação, confira /health, /robots.txt e o fluxo do painel na
+  origem. Compare o arquivo com o servido no domínio público: o Cloudflare
+  pode fornecer um robots.txt gerenciado. Identifique a camada que respondeu
+  ao relatar um 403 ou regras divergentes. Registre a hora da reinicialização
+  ao comparar os logs anteriores e novos.

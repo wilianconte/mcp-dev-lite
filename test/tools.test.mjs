@@ -231,10 +231,12 @@ test('multi_edit_file aplica multiplas edicoes de forma atomica', async () => {
           path: file,
           edits: [
             { old_string: 'const a = 10;', new_string: 'const a = 999;' },
+            { old_string: 'const b = 2;', new_string: 'const b = 20;' },
+            { old_string: 'const c = $&30;', new_string: 'const c = 30;' },
             { old_string: 'TRECHO_INEXISTENTE', new_string: 'x' },
           ],
         }),
-      /Edicao #2/,
+      /Edicao #4/,
     );
     // Garante atomicidade: a primeira edicao do lote que falhou nao pode ter sido gravada.
     assert.equal(await readFile(file, 'utf8'), 'const a = 10;\nconst b = 2;\nconst c = $&30;\n');

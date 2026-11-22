@@ -97,7 +97,16 @@ test('servidor integra auth, sessoes MCP, auditoria, proxy e OAuth PKCE', { time
   try {
     const health = await waitForHealth(baseUrl, child);
     assert.equal(health.status, 'ok');
+    assert.equal(health.version, '1.5.2');
     assert.equal(health.tools, undefined, 'health nao deve enumerar ferramentas publicamente');
+
+    const robots = await fetch(`${baseUrl}/robots.txt`, { redirect: 'manual' });
+    assert.equal(robots.status, 200);
+    assert.match(robots.headers.get('content-type') ?? '', /^text\/plain/);
+    const rules = await robots.text();
+    assert.match(rules, /^User-agent: \*$/m);
+    assert.match(rules, /^Disallow: \/logs\/$/m);
+    assert.match(rules, /^Allow: \/logs\/login$/m);
 
     const unauthorized = await fetch(`${baseUrl}/mcp`, {
       method: 'POST',
@@ -138,6 +147,7 @@ test('servidor integra auth, sessoes MCP, auditoria, proxy e OAuth PKCE', { time
     );
     assert.equal(initialized.response.status, 200, initialized.text);
     assert.equal(initialized.body?.result?.serverInfo?.name, 'mcp-dev-agent');
+    assert.equal(initialized.body.result.serverInfo.version, health.version);
     const sessionId = initialized.response.headers.get('mcp-session-id');
     assert.ok(sessionId, 'initialize deve retornar mcp-session-id');
 
@@ -159,6 +169,7 @@ test('servidor integra auth, sessoes MCP, auditoria, proxy e OAuth PKCE', { time
     const auditLines = (await readFile(auditPath, 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
     const callAudit = auditLines.find((entry) => entry.tool === 'list_directory');
     assert.ok(callAudit, 'tools/call deve gerar registro de auditoria');
+    assert.equal(callAudit.version, health.version);
     assert.equal(callAudit.session_id, sessionId);
     assert.equal(callAudit.client_id, 'static-token');
     assert.equal(callAudit.remote_ip, forwardedIp, 'trust proxy loopback deve usar X-Forwarded-For do proxy local');
@@ -286,9 +297,13 @@ test('servidor integra auth, sessoes MCP, auditoria, proxy e OAuth PKCE', { time
 
     const loginPageRes = await fetch(`${baseUrl}/logs/login`, { headers: { accept: 'text/html' } });
     assert.equal(loginPageRes.status, 200);
+    assert.equal(loginPageRes.headers.get('x-robots-tag'), 'noindex');
     const loginPage = await loginPageRes.text();
     assert.match(loginPage, /Entrar no MCP Monitor/);
     assert.doesNotMatch(loginPage, new RegExp(staticToken));
+
+    const expiredLogin = await fetch(`${baseUrl}/logs/login?expired=1`);
+    assert.match(await expiredLogin.text(), /Sua sessão expirou/);
 
     const invalidLoginRes = await fetch(`${baseUrl}/logs/login`, {
       method: 'POST',
@@ -327,6 +342,7 @@ test('servidor integra auth, sessoes MCP, auditoria, proxy e OAuth PKCE', { time
 
     const anonymousLogsApiRes = await fetch(`${baseUrl}/logs/api`);
     assert.equal(anonymousLogsApiRes.status, 401, '/logs/api sem credencial deve exigir autenticacao');
+    assert.equal(anonymousLogsApiRes.headers.get('x-robots-tag'), 'noindex');
 
     const malformedCookieLogsRes = await fetch(`${baseUrl}/logs`, {
       headers: { cookie: 'mcp_monitor_session=%' },
@@ -357,12 +373,14 @@ test('servidor integra auth, sessoes MCP, auditoria, proxy e OAuth PKCE', { time
     assert.match(logsHtml, /mcp_monitor_alert_cfg_v1/);
     assert.match(logsHtml, /action="\/logs\/logout"/);
 
-    const kpisRes = await fetch(`${baseUrl}/logs/kpis?window=v1.5.1&compare=v1.5.0`, {
+    const kpisRes = await fetch(`${baseUrl}/logs/kpis`, {
       headers: { cookie: loginCookie?.split(';', 1)[0] ?? '' },
     });
     assert.equal(kpisRes.status, 200);
     const kpiReport = await kpisRes.json();
-    assert.equal(kpiReport.currentVersion, '1.5.1');
+    assert.equal(kpiReport.currentVersion, health.version);
+    assert.equal(kpiReport.windowKey, 'v1.5.2');
+    assert.equal(kpiReport.compareKey, 'v1.5.1');
     assert.ok(kpiReport.current.reliability.totalCalls >= 1);
     assert.ok(kpiReport.cacheStats, 'kpiReport deve incluir estatisticas de cache zero-stale');
     assert.ok(kpiReport.auditWriteStats.writes >= 1, 'kpiReport deve incluir latencia e contagem de escrita da auditoria');

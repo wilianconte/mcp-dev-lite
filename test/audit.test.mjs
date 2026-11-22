@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { auditLogPath, auditToolCall, getAuditWriteStats, sanitizeAuditValue, summarizeToolResult } from '../dist/audit.js';
@@ -82,7 +82,7 @@ test('McpMonitor classifica saida de comando nao zero e preserva kill intenciona
     result: { content: [{ type: 'text', text: 'exit_code: killed\nstatus: killed' }] },
   });
 
-  const report = monitor.getKpiReport('v1.5.1', 'none').current;
+  const report = monitor.getKpiReport(undefined, 'none').current;
   assert.equal(report.reliability.totalErrors, 1);
   assert.equal(report.diagnostics.errorBreakdown.commandNonzeroExit, 1);
   assert.equal(report.polling.pollErrors, 0);
@@ -139,6 +139,39 @@ test('auditToolCall rotaciona audit.jsonl quando excede MCP_AUDIT_MAX_BYTES e hy
   }
 });
 
+test('a janela da nova versao comeca zerada e restaura somente suas chamadas depois de reiniciar', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'mcp-version-window-'));
+  const file = path.join(root, 'audit.jsonl');
+  const entry = (version, duration_ms) => JSON.stringify({ version, tool: 'read_file', duration_ms, args: {} }) + '\n';
+  try {
+    await writeFile(file + '.1', entry('1.5.1', 300));
+    await writeFile(file, entry('1.5.1', 400));
+    const fresh = new McpMonitor(1);
+    fresh.getSnapshot(); // A interface pode abrir antes de o historico carregar.
+    await fresh.hydrateFromAuditFile(file);
+    const snapshot = fresh.getSnapshot();
+    assert.equal(snapshot.kpis.windowKey, 'v1.5.2');
+    assert.equal(snapshot.kpis.compareKey, 'v1.5.1');
+    assert.equal(snapshot.kpis.current.reliability.totalCalls, 0);
+    assert.equal(snapshot.kpis.baseline.reliability.totalCalls, 2);
+    assert.equal(snapshot.stats.totalToolCalls, 0);
+    assert.equal(snapshot.stats.avgDurationMs, 0);
+    assert.equal(snapshot.history.hydratedAuditEntries, 2);
+
+    await writeFile(file, entry('1.5.1', 400) + entry('1.5.2', 4) + entry('1.5.2', 8));
+    const restarted = new McpMonitor(1);
+    await restarted.hydrateFromAuditFile(file);
+    const restored = restarted.getSnapshot();
+    assert.equal(restored.stats.totalToolCalls, 2);
+    assert.equal(restored.stats.avgDurationMs, 6);
+    assert.equal(restored.kpis.versionCounts['1.5.1'], 2);
+    assert.equal(restored.kpis.current.reliability.totalCalls, 2);
+    assert.equal(restarted.getKpiReport('all', 'none').current.reliability.totalCalls, 4);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('auditoria serializa chamadas concorrentes antes de rotacionar o arquivo', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'mcp-audit-concurrent-'));
   const auditFile = path.join(root, 'audit.jsonl');
@@ -172,6 +205,29 @@ test('auditoria serializa chamadas concorrentes antes de rotacionar o arquivo', 
     else process.env.MCP_AUDIT_MAX_BYTES = previousMax;
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test('recuperacao entre sessoes considera cliente, arquivo, leitura e janela de tempo', () => {
+  const monitor = new McpMonitor(50);
+  const start = Date.now();
+  function record(tool, clientId, path, seconds, error) {
+    const time = start + seconds * 1000;
+    const args = tool === 'read_files' ? { files: [{ path }] } : { path };
+    const id = monitor.startToolCall({ tool, args, clientId, sessionId: String(seconds), startedAtMs: time });
+    monitor.finishToolCall(id, { error, finishedAtMs: time });
+  }
+  record('edit_file', 'a', '/repo/a', 0, 'old_string nao encontrado');
+  record('edit_file', 'b', '/repo/a', 1);
+  record('read_files', 'a', '/repo/a', 2);
+  record('multi_edit_file', 'a', '/repo/a', 3);
+  record('edit_file', 'a', '/repo/b', 4, 'Caminho inexistente em edit_file');
+  record('edit_file', 'a', '/repo/c', 5);
+  record('edit_file', 'b', '/repo/b', 6);
+  record('edit_file', 'a', '/repo/b', 605);
+  const { editing } = monitor.getKpiReport(undefined, 'none').current;
+  assert.equal(editing.recoverableErrors, 2);
+  assert.equal(editing.recoveredWithRead, 1);
+  assert.equal(editing.selfHealedWithoutRead, 0);
 });
 
 test('McpMonitor calcula KPIs qualitativos (Self-Heal, Polling, Higiene e Massa Critica)', () => {
@@ -234,7 +290,7 @@ test('McpMonitor calcula KPIs qualitativos (Self-Heal, Polling, Higiene e Massa 
     error: new Error('Job nao encontrado ou expirado: 99999999-2222-3333-4444-555555555555.'),
   });
 
-  const report = monitor.getKpiReport('v1.5.1', 'v1.4.9');
+  const report = monitor.getKpiReport(undefined, 'v1.4.9');
   assert.equal(report.current.reliability.totalCalls, 6);
   assert.equal(report.current.reliability.totalErrors, 3);
   assert.equal(report.current.editing.totalEdits, 2);

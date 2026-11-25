@@ -1,3 +1,4 @@
+import { configuredExpiredVersions, inferAuditVersion, previousVersion, releasePeriods } from "./audit-retention.js";
 import { randomUUID } from "node:crypto";
 import { open } from "node:fs/promises";
 import { Router, type Request, type Response } from "express";
@@ -5,6 +6,7 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import {
   MCP_SERVER_VERSION,
   getAuditWriteStats,
+  isCommandTool,
   sanitizeAuditValue,
   summarizeToolResult,
   truncateString,
@@ -19,26 +21,9 @@ const SSE_HEARTBEAT_MS = 15_000;
 const MAX_HYDRATE_KPI_BYTES = 25 * 1024 * 1024;
 const MAX_KPI_ENTRIES = 50_000;
 
-const PREVIOUS_VERSION = "1.5.1";
 const CURRENT_KPI_WINDOW = `v${MCP_SERVER_VERSION}`;
-const BASELINE_KPI_WINDOW = `v${PREVIOUS_VERSION}`;
-
-// Mantem as versoes selecionaveis mesmo quando o arquivo de auditoria esta vazio.
-const historicalKpiPeriods = new Map([
-  [PREVIOUS_VERSION, "20/nov–22/nov"],
-  ["1.5.0", "16/nov–20/nov"],
-  ["1.4.9", "13/nov–16/nov"],
-  ["1.4.8", "12/nov–13/nov"],
-  ["1.4.7", "11/nov–12/nov"],
-  ["1.4.6", "08/nov–10/nov"],
-  ["1.4.5", "06/nov–08/nov"],
-  ["1.4.4", "25/out–06/nov"],
-  ["1.4.3", "20/out–25/out"],
-]);
-
-const DEPLOY_TS_V143 = Date.parse("2026-10-20T09:57:00.000Z");
-const DEPLOY_TS_V144 = Date.parse("2026-10-25T16:59:55.000Z");
-const DEPLOY_TS_V145 = Date.parse("2026-11-06T16:32:54.000Z");
+const BASELINE_KPI_WINDOW = `v${previousVersion}`;
+const historicalKpiPeriods = new Map(Array.from(releasePeriods).filter(([v]) => !configuredExpiredVersions.has(v)));
 
 export type KpiErrorKind =
   | "multiple_occurrences"
@@ -58,6 +43,7 @@ export interface KpiCallEntry {
   durationMs: number;
   isError: boolean;
   outcome: ToolOutcome;
+  jobOutcome?: ToolOutcome;
   errorKind?: KpiErrorKind;
   errorMsg?: string;
   textChars: number;
@@ -138,6 +124,7 @@ export interface KpiWindowMetrics {
     startCommandCalls: number;
     pollCommandCalls: number;
     pollErrors: number;
+    nonzeroJobResults: number;
     pollSuccessPct: number;
     pollsPerJob: number;
     longWaitPolls: number;
@@ -215,16 +202,6 @@ export interface KpiComparisonReport {
   auditWriteStats: ReturnType<typeof getAuditWriteStats>;
 }
 
-function inferAuditVersion(rawVersion: unknown, tsMs: number): string {
-  if (typeof rawVersion === "string" && rawVersion.trim()) {
-    return rawVersion.trim().replace(/^v/i, "");
-  }
-  if (tsMs >= DEPLOY_TS_V145) return "1.4.5";
-  if (tsMs >= DEPLOY_TS_V144) return "1.4.4";
-  if (tsMs >= DEPLOY_TS_V143) return "1.4.3";
-  return "pre-1.4.3";
-}
-
 function classifyErrorKind(tool: string, errMsg: string, timedOut: boolean, outcome: ToolOutcome): KpiErrorKind {
   if (timedOut || (/timeout/i.test(errMsg) && (tool === "run_command" || tool === "start_command"))) {
     return "sync_timeout";
@@ -238,14 +215,14 @@ function classifyErrorKind(tool: string, errMsg: string, timedOut: boolean, outc
   return "other";
 }
 
-function inferOutcome(resultObj: ToolResultSummary | undefined, rawError: string): ToolOutcome {
-  if (rawError) return "tool_error";
+function inferOutcome(tool: string, resultObj: ToolResultSummary | undefined, rawError: string): ToolOutcome {
+  if (rawError || resultObj?.is_error || resultObj?.outcome === "tool_error") return "tool_error";
+  if (!isCommandTool(tool)) return "success";
   if (resultObj?.outcome) return resultObj.outcome;
   if (resultObj?.timed_out || resultObj?.exit_code === "timeout") return "timeout";
   if (resultObj?.exit_code === "killed" || resultObj?.job_status === "killed") return "killed";
   if (resultObj?.exit_code === "output_limit" || resultObj?.job_status === "output_limit") return "output_limit";
   if (typeof resultObj?.exit_code === "number" && resultObj.exit_code !== 0) return "command_nonzero_exit";
-  if (resultObj?.is_error) return "tool_error";
   if (resultObj?.job_status === "running" || resultObj?.exit_code === "running") return "running";
   return "success";
 }
@@ -273,7 +250,11 @@ function buildKpiEntryFromAudit(parsed: Record<string, unknown>): KpiCallEntry |
   const durationMs = typeof parsed.duration_ms === "number" ? Math.max(0, parsed.duration_ms) : 0;
   const resultObj = (parsed.result as ToolResultSummary | undefined) ?? undefined;
   const rawError = typeof parsed.error === "string" ? parsed.error : "";
-  const outcome = inferOutcome(resultObj, rawError);
+  const reportedOutcome = inferOutcome(tool, resultObj, rawError);
+  const jobOutcome = tool === "poll_command" && reportedOutcome !== "tool_error"
+    ? resultObj?.job_outcome ?? reportedOutcome
+    : undefined;
+  const outcome = jobOutcome ? "success" : reportedOutcome;
   const isError = outcome !== "success" && outcome !== "running" && outcome !== "killed";
   const timedOut = Boolean(resultObj?.timed_out);
   const textChars = typeof resultObj?.text_chars === "number" ? resultObj.text_chars : 0;
@@ -324,6 +305,7 @@ function buildKpiEntryFromAudit(parsed: Record<string, unknown>): KpiCallEntry |
     durationMs,
     isError,
     outcome,
+    jobOutcome,
     ...(errorKind ? { errorKind } : {}),
     ...(errorMsg ? { errorMsg } : {}),
     textChars,
@@ -380,6 +362,7 @@ const NATIVE_READ_SEARCH_TOOLS = new Set([
 function filterKpiEntriesByWindow(entries: KpiCallEntry[], windowKey: string, nowMs = Date.now()): { list: KpiCallEntry[]; label: string } {
   const norm = (windowKey || CURRENT_KPI_WINDOW).trim();
   const version = norm.replace(/^v/i, "");
+  if (configuredExpiredVersions.has(version)) return { list: [], label: `Versao ${version} expurgada` };
   const period = historicalKpiPeriods.get(version);
   if (period) {
     return { list: entries.filter((e) => e.version === version), label: `Versao v${version} (${period})` };
@@ -424,6 +407,7 @@ function computeKpiWindowMetrics(entries: KpiCallEntry[], windowKey: string, win
   let startCommandCalls = 0;
   let pollCommandCalls = 0;
   let pollErrors = 0;
+  let nonzeroJobResults = 0;
   let longWaitPolls = 0;
   let incrementalOffsetPolls = 0;
   let autoCorrectedJobIds = 0;
@@ -538,7 +522,8 @@ function computeKpiWindowMetrics(entries: KpiCallEntry[], windowKey: string, win
       if (e.compactedFrames) compactedWatchFrames += e.compactedFrames;
     } else if (e.tool === "poll_command") {
       pollCommandCalls += 1;
-      if (e.isError) pollErrors += 1;
+      if (e.outcome === "tool_error") pollErrors += 1;
+      if (e.jobOutcome === "command_nonzero_exit") nonzeroJobResults += 1;
       if ((e.waitMs ?? 0) >= 60_000) longWaitPolls += 1;
       if (e.hasIncrementalOffset) incrementalOffsetPolls += 1;
       if (e.autoCorrectedJobId) autoCorrectedJobIds += 1;
@@ -726,6 +711,7 @@ function computeKpiWindowMetrics(entries: KpiCallEntry[], windowKey: string, win
       startCommandCalls,
       pollCommandCalls,
       pollErrors,
+      nonzeroJobResults,
       pollSuccessPct,
       pollsPerJob,
       longWaitPolls,
@@ -948,6 +934,7 @@ export class McpMonitor {
         try {
           const parsed = JSON.parse(line) as Record<string, unknown>;
           const kpiEntry = buildKpiEntryFromAudit(parsed);
+          if (kpiEntry && configuredExpiredVersions.has(kpiEntry.version)) continue;
           if (kpiEntry) {
             this.pushKpiEntry(kpiEntry);
             this.hydratedAuditEntries += 1;
@@ -981,7 +968,13 @@ export class McpMonitor {
               clientId: (parsed.client_id as string | null) ?? null,
               remoteIp: (parsed.remote_ip as string | null) ?? null,
               args: parsed.args,
-              result: resultObj,
+              result: resultObj && kpiEntry ? {
+                ...resultObj,
+                outcome: kpiEntry.outcome,
+                job_outcome: kpiEntry.jobOutcome,
+                exit_code: isCommandTool(kpiEntry.tool) ? resultObj.exit_code : undefined,
+                job_status: isCommandTool(kpiEntry.tool) ? resultObj.job_status : undefined,
+              } : resultObj,
               error: typeof parsed.error === "string" ? parsed.error : undefined,
             };
             this.pushTransaction(record, false);
@@ -1136,7 +1129,7 @@ export class McpMonitor {
     record.timestamp = new Date(finishedAtMs).toISOString();
 
     if (outcome.result) {
-      record.result = summarizeToolResult(outcome.result, true);
+      record.result = summarizeToolResult(outcome.result, true, record.tool ?? "");
     }
     if (outcome.error) {
       record.error = truncateString(
@@ -1252,7 +1245,8 @@ export class McpMonitor {
       versionCounts = { ...this.kpiVersionCountsCache.counts };
     } else {
       versionCounts = Object.fromEntries(
-        [MCP_SERVER_VERSION, ...historicalKpiPeriods.keys(), "pre-1.4.3"].map((version) => [version, 0]),
+        [MCP_SERVER_VERSION, ...historicalKpiPeriods.keys(), "pre-1.4.3"]
+          .filter((version) => !configuredExpiredVersions.has(version)).map((version) => [version, 0]),
       );
       for (const e of this.kpiEntries) {
         versionCounts[e.version] = (versionCounts[e.version] ?? 0) + 1;
@@ -2342,7 +2336,7 @@ function renderLogsDashboardHtml(): string {
 
         <label class="muted" style="font-size:12px;font-weight:600;text-transform:uppercase;margin-left:8px;">Comparar com:</label>
         <select id="kpi-compare-select">
-          ${Array.from(historicalKpiPeriods.keys(), (v) => `<option value="v${v}"${v === PREVIOUS_VERSION ? " selected" : ""}>Baseline v${v}</option>`).join("\n")}
+          ${Array.from(historicalKpiPeriods.keys(), (v) => `<option value="v${v}"${v === previousVersion ? " selected" : ""}>Baseline v${v}</option>`).join("\n")}
           <option value="all">Media Historica (Tudo)</option>
           <option value="none">Sem comparacao</option>
         </select>
@@ -3406,7 +3400,9 @@ function renderLogsDashboardHtml(): string {
         rows: [
           ['Densidade de polling (polls/job)', c.polling.pollsPerJob + ' (' + c.polling.pollCommandCalls + ' polls / ' + c.polling.startCommandCalls + ' jobs)'],
           ['Paginacao incremental (offset > 0)', c.polling.incrementalOffsetPct + '% (' + c.polling.incrementalOffsetPolls + ' calls)'],
-          ['Erros de job_id / Auto-corrigidos', c.polling.pollErrors + ' erro(s) / ' + c.polling.autoCorrectedJobIds + ' typo(s) corrigido(s)'],
+          ['Consultas bem-sucedidas', (c.polling.pollCommandCalls - c.polling.pollErrors) + ' / ' + c.polling.pollCommandCalls],
+          ['IDs invalidos / autocorrigidos', c.diagnostics.errorBreakdown.invalidJobId + ' / ' + c.polling.autoCorrectedJobIds],
+          ['Consultas que retornaram comando com saida nao zero', c.polling.nonzeroJobResults],
         ],
       },
       {

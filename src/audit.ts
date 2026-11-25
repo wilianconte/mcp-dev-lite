@@ -65,6 +65,8 @@ export interface ToolResultSummary {
   compacted_watch_frames?: number;
   exit_code?: number | string;
   job_status?: string;
+  job_outcome?: ToolOutcome;
+  artifact_id?: string;
   timed_out?: boolean;
   preview?: string;
 }
@@ -78,7 +80,11 @@ export type ToolOutcome =
   | "output_limit"
   | "running";
 
-export function summarizeToolResult(result: CallToolResult, includePreview = false): ToolResultSummary {
+export function isCommandTool(tool: string): boolean {
+  return tool === "run_command" || tool === "start_command" || tool === "poll_command";
+}
+
+export function summarizeToolResult(result: CallToolResult, includePreview = false, tool = "run_command"): ToolResultSummary {
   let textChars = 0;
   let imageBase64Chars = 0;
   let jobId: string | undefined;
@@ -93,32 +99,35 @@ export function summarizeToolResult(result: CallToolResult, includePreview = fal
     contentTypes.push(item.type);
     if (item.type === "text") {
       textChars += item.text.length;
+      if (includePreview && textSnippets.length < 3) textSnippets.push(item.text);
+      if (!isCommandTool(tool)) continue;
+      const header = item.text.split(/^stdout:|^stderr[: (]/m, 1)[0];
       if (jobId === undefined) {
-        const jobMatch = item.text.match(/^job_id:\s*([0-9a-f-]{36})\b/m);
+        const jobMatch = header.match(/^job_id:\s*([0-9a-f-]{36})\b/m);
         if (jobMatch) {
           jobId = jobMatch[1];
         }
       }
       if (jobIdAutocorrectedFrom === undefined) {
-        const autoMatch = item.text.match(/^job_id_autocorrected_from:\s*(\S+)/m);
+        const autoMatch = header.match(/^job_id_autocorrected_from:\s*(\S+)/m);
         if (autoMatch) {
           jobIdAutocorrectedFrom = autoMatch[1];
         }
       }
       if (compactedWatchFrames === undefined) {
-        const framesMatch = item.text.match(/^compacted_watch_frames:\s*(\d+)/m);
+        const framesMatch = header.match(/^compacted_watch_frames:\s*(\d+)/m);
         if (framesMatch) {
           compactedWatchFrames = Number(framesMatch[1]);
         }
       }
       if (jobStatus === undefined) {
-        const statusMatch = item.text.match(/^status:\s*(running|completed|timed_out|output_limit|killed)\b/m);
+        const statusMatch = header.match(/^status:\s*(running|completed|timed_out|output_limit|killed)\b/m);
         if (statusMatch) {
           jobStatus = statusMatch[1];
         }
       }
       if (exitCode === undefined) {
-        const match = item.text.match(/^exit[_ ]code:\s*([^\s(]+)(?:\s*\(([^)]+)\))?/m);
+        const match = header.match(/^exit[_ ]code:\s*([^\s(]+)(?:\s*\(([^)]+)\))?/m);
         if (match) {
           const rawCode = match[1];
           if (rawCode === "running") {
@@ -131,15 +140,13 @@ export function summarizeToolResult(result: CallToolResult, includePreview = fal
           }
         }
       }
-      if (includePreview && textSnippets.length < 3) {
-        textSnippets.push(item.text);
-      }
+
     }
     if (item.type === "image") imageBase64Chars += item.data.length;
   }
   const outcome: ToolOutcome = result.isError === true
     ? "tool_error"
-    : timedOut || exitCode === "timeout"
+    : timedOut || exitCode === "timeout" || jobStatus === "timed_out"
       ? "timeout"
       : exitCode === "killed" || jobStatus === "killed"
         ? "killed"
@@ -152,7 +159,9 @@ export function summarizeToolResult(result: CallToolResult, includePreview = fal
               : "success";
   const summary: ToolResultSummary = {
     is_error: result.isError === true,
-    outcome,
+    outcome: tool === "poll_command" && !result.isError ? "success" : outcome,
+    ...(tool === "poll_command" && !result.isError ? { job_outcome: outcome } : {}),
+    ...(typeof result._meta?.artifact_id === "string" ? { artifact_id: result._meta.artifact_id } : {}),
     content_types: contentTypes,
     text_chars: textChars,
     image_base64_chars: imageBase64Chars,
@@ -277,7 +286,7 @@ export async function auditToolCall(event: ToolAuditEvent): Promise<void> {
     remote_ip: event.remoteIp ?? null,
     duration_ms: Math.max(0, finishedAtMs - event.startedAtMs),
     args: sanitizeAuditValue(event.args),
-    ...(event.result ? { result: summarizeToolResult(event.result, false) } : {}),
+    ...(event.result ? { result: summarizeToolResult(event.result, false, event.tool) } : {}),
     ...(event.error
       ? { error: truncateString(event.error instanceof Error ? event.error.message : String(event.error)) }
       : {}),

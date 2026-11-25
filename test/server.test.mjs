@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -69,6 +69,11 @@ test('servidor integra auth, sessoes MCP, auditoria, proxy e OAuth PKCE', { time
   const baseUrl = `http://127.0.0.1:${port}`;
   const auditPath = path.join(root, 'audit', 'audit.jsonl');
   const dataDir = path.join(root, 'data');
+  await mkdir(path.dirname(auditPath), { mode: 0o700 });
+  const history = ['1.5.0', '1.5.1', '1.5.2'].map(version => JSON.stringify({
+    version, timestamp: new Date().toISOString(), event: 'mcp.tool_call', tool: 'read_file', args: {},
+  }));
+  await writeFile(auditPath + '.1', history.join('\n') + '\n', { mode: 0o600 });
   const staticToken = 'integration-static-token';
   const approvalPassword = 'integration-approval-password';
   const child = spawn(process.execPath, ['dist/server.js'], {
@@ -81,6 +86,7 @@ test('servidor integra auth, sessoes MCP, auditoria, proxy e OAuth PKCE', { time
       MCP_AUTH_TOKEN: staticToken,
       OAUTH_APPROVAL_PASSWORD: approvalPassword,
       MCP_AUDIT_LOG_PATH: auditPath,
+      MCP_AUDIT_RETAIN_VERSIONS: '3',
       MCP_AUDIT_STDERR: 'false',
       MCP_DATA_DIR: dataDir,
       MCP_TRUST_PROXY: 'loopback',
@@ -97,7 +103,7 @@ test('servidor integra auth, sessoes MCP, auditoria, proxy e OAuth PKCE', { time
   try {
     const health = await waitForHealth(baseUrl, child);
     assert.equal(health.status, 'ok');
-    assert.equal(health.version, '1.5.2');
+    assert.equal(health.version, '1.5.3');
     assert.equal(health.tools, undefined, 'health nao deve enumerar ferramentas publicamente');
 
     const robots = await fetch(`${baseUrl}/robots.txt`, { redirect: 'manual' });
@@ -379,8 +385,12 @@ test('servidor integra auth, sessoes MCP, auditoria, proxy e OAuth PKCE', { time
     assert.equal(kpisRes.status, 200);
     const kpiReport = await kpisRes.json();
     assert.equal(kpiReport.currentVersion, health.version);
-    assert.equal(kpiReport.windowKey, 'v1.5.2');
-    assert.equal(kpiReport.compareKey, 'v1.5.1');
+    assert.equal(kpiReport.windowKey, 'v1.5.3');
+    assert.equal(kpiReport.compareKey, 'v1.5.2');
+    assert.deepEqual(Object.keys(kpiReport.versionCounts), ['1.5.3', '1.5.2', '1.5.1']);
+    assert.equal(kpiReport.baseline.reliability.totalCalls, 1);
+    assert.doesNotMatch(logsHtml, /option value="v1\.5\.0"/);
+    assert.equal(await readFile(auditPath + '.1', 'utf8'), history.slice(1).join('\n') + '\n');
     assert.ok(kpiReport.current.reliability.totalCalls >= 1);
     assert.ok(kpiReport.cacheStats, 'kpiReport deve incluir estatisticas de cache zero-stale');
     assert.ok(kpiReport.auditWriteStats.writes >= 1, 'kpiReport deve incluir latencia e contagem de escrita da auditoria');

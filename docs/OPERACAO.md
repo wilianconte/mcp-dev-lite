@@ -90,6 +90,27 @@ sudo systemctl restart mcp-dev-lite-agent.service
 
 O guia de túnel está em [`DEPLOY-CLOUDFLARE.md`](./DEPLOY-CLOUDFLARE.md).
 
+## Expurgo da auditoria local
+
+A simulação usa os arquivos `audit.jsonl` e `audit.jsonl.1` definidos por
+`MCP_AUDIT_LOG_PATH` ou `MCP_DATA_DIR`. Após o build, execute
+`node scripts/preview-audit-retention.mjs 3` com a configuração da instância.
+O relatório mostra as linhas e os bytes elegíveis por arquivo. O número inclui
+a versão atual. Na 1.5.3, três versões correspondem a 1.5.3, 1.5.2 e 1.5.1.
+
+Para aplicar a política aprovada, configure `MCP_AUDIT_RETAIN_VERSIONS` na
+unidade **mcp-dev-lite-agent.service** com a quantidade escolhida (mínimo 2).
+Use um override próprio da unidade quando o ambiente for compartilhado.
+A configuração ausente mantém a rotação por tamanho existente. Com a retenção
+ativa, o processo compacta cada JSONL por substituição atômica antes de aceitar
+chamadas e carrega as versões retidas no painel. Reiniciar a mesma versão é
+idempotente. O limite de tamanho da rotação continua valendo.
+
+O expurgo remove eventos de ferramentas atribuíveis a versões conhecidas
+anteriores ao corte. Linhas malformadas e versões desconhecidas são preservadas.
+O escopo é a auditoria JSONL desta instância e seu painel. O journal do systemd,
+os dados OAuth e os objetos e tags Git possuem ciclos de vida independentes.
+
 ## Health check
 
 `GET /health` não exige autenticação.
@@ -99,7 +120,7 @@ Exemplo esperado:
 ```json
 {
   "status": "ok",
-  "version": "1.5.2"
+  "version": "1.5.3"
 }
 ```
 

@@ -11,7 +11,10 @@ Ao revisar os logs
   O Express pode registrar /kpis e /stream relativos ao prefixo /logs.
   Conte POST /mcp separadamente e registre se havia cabeçalho Authorization.
 - Use data/audit.jsonl e sua rotação .1 para avaliar chamadas que chegaram
-  às ferramentas. Informe versão, janela, fuso e denominador. Diferencie
+  às ferramentas. Um poll bem-sucedido tem o resultado do processo em
+  job_outcome; a leitura paginada usa o artifact_id do produtor. Não some
+  consultas repetidas ao mesmo job como execuções distintas. Informe versão,
+  janela, fuso e denominador. Diferencie
   exceções da ferramenta, código de saída do comando, timeout e job em curso.
   Nos relatórios, use contagens agregadas e omita credenciais e argumentos.
 
@@ -50,7 +53,10 @@ Validação e publicação
   Para correções, incremente o patch em package.json e package-lock.json.
   Faça a versão anterior ficar disponível como referência no painel.
 - Inicie em zero os contadores de log e a amostra de KPIs da nova versão.
-  Preserve audit.jsonl e audit.jsonl.1 com as versões originais dos eventos.
+  Preserve as versões originais dos eventos retidos. Antes de aplicar um
+  expurgo, simule com node scripts/preview-audit-retention.mjs N e confira
+  linhas e bytes com a política aprovada para a unidade Lite. Atualize o
+  catálogo releasePeriods em src/audit-retention.ts a cada publicação.
   Ao reiniciar a mesma versão, restaure as chamadas já registradas para ela.
 - Confirme a versão em /health, no handshake MCP e na auditoria. Verifique
   que /logs/kpis abre na versão nova e que a anterior mantém sua contagem.

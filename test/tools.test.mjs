@@ -42,6 +42,7 @@ test('run_command preserva saida grande e permite paginacao posterior', async ()
   assert.match(text, /TAIL_MARKER/);
   const id = text.match(/artifact_id: ([0-9a-f-]+)/)?.[1];
   assert.ok(id, 'artifact_id deve ser retornado');
+  assert.equal(result._meta.artifact_id, id);
   const storeDir = path.join(os.tmpdir(), 'mcp-dev-agent-output');
   const stored = await stat(path.join(storeDir, `${id}.txt`));
   const directory = await stat(storeDir);
@@ -242,6 +243,30 @@ test('multi_edit_file aplica multiplas edicoes de forma atomica', async () => {
     assert.equal(await readFile(file, 'utf8'), 'const a = 10;\nconst b = 2;\nconst c = $&30;\n');
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+test('multi_edit_file identifica o bloco ambiguo e aceita a repeticao integral corrigida', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'mcp-batch-retry-'));
+  const file = path.join(dir, 'config.txt');
+  const original = 'title=old\n[first]\nenabled=false\n[second]\nenabled=false\n';
+  const edits = [
+    { old_string: 'title=old', new_string: 'title=new' },
+    { old_string: 'enabled=false', new_string: 'enabled=true' },
+  ];
+  try {
+    await writeFile(file, original);
+    await assert.rejects(tool('multi_edit_file').handler({ path: file, edits }), err => {
+      assert.match(err.message, /Blocos com falha: #2\./);
+      assert.match(err.message, /linhas 3, 5/);
+      assert.match(err.message, /reenvie o lote completo/i);
+      return true;
+    });
+    assert.equal(await readFile(file, 'utf8'), original);
+    edits[1] = { old_string: '[second]\nenabled=false', new_string: '[second]\nenabled=true' };
+    await tool('multi_edit_file').handler({ path: file, edits });
+    assert.equal(await readFile(file, 'utf8'), 'title=new\n[first]\nenabled=false\n[second]\nenabled=true\n');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 });
 test('start_command e poll_command acompanham job em background, sugerem next_offset e permitem kill', async () => {
@@ -836,6 +861,8 @@ test('v1.4.7: normalizacao de indentacao a esquerda, validacao multi-bloco em mu
       (err) => {
         assert.match(err.message, /Edicao #2 \(edicoes #1\.\.#1 validadas OK\): old_string nao encontrado/);
         assert.match(err.message, /Edicao #3: old_string nao encontrado/);
+        assert.match(err.message, /Blocos com falha: #2, #3/);
+        assert.match(err.message, /reenvie o lote completo/i);
         assert.match(err.message, /amostra 13:26Z registrou 30\/70 CRs/);
         assert.match(err.message, /Revisar e integrar a PR GitOps DEV #1101/);
         return true;

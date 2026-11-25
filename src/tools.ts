@@ -1301,7 +1301,7 @@ async function commandResult(fullOutput: string): Promise<CallToolResult> {
   if (fullOutput.length <= MAX_PREVIEW_CHARS) return textResult(fullOutput);
   const artifact = await storeTextArtifact(fullOutput);
   const preview = previewText(fullOutput).text;
-  return textResult(
+  const result = textResult(
     `${preview}\n\n` +
       `[saida completa preservada]\n` +
       `artifact_id: ${artifact.id}\n` +
@@ -1309,6 +1309,8 @@ async function commandResult(fullOutput: string): Promise<CallToolResult> {
       `total_bytes: ${artifact.bytes}\n` +
       `Use read_command_output com artifact_id e offset para ler qualquer trecho sem perda.`,
   );
+  result._meta = { artifact_id: artifact.id };
+  return result;
 }
 
 interface ImageInfo {
@@ -3577,7 +3579,8 @@ export const tools: ToolDef[] = [
             i > 0 &&
             edits
               .slice(0, i)
-              .some((prev) => prev.old_string === edit.old_string && prev.new_string === edit.new_string);
+              .some((prev, index) => passedEditNumbers.includes(index + 1) &&
+                  prev.old_string === edit.old_string && prev.new_string === edit.new_string);
           if (alreadyAppliedInBatch) {
             passedEditNumbers.push(i + 1);
             continue;
@@ -3598,7 +3601,8 @@ export const tools: ToolDef[] = [
           }
           if (failures.length < 4) {
             const hint = buildMissingOldStringHint(updated, edit.old_string);
-            failures.push(`${editPrefix}: old_string nao encontrado em ${target}. Nenhuma alteracao foi gravada.${hint}`);
+            const anchor = edit.old_string.trim().split("\n", 1)[0].slice(0, 120);
+            failures.push(`${editPrefix}: old_string nao encontrado em ${target}. Inicio procurado: ${JSON.stringify(anchor)}. Nenhuma alteracao foi gravada.${hint}`);
           }
           continue;
         }
@@ -3679,7 +3683,9 @@ export const tools: ToolDef[] = [
           passedEditNumbers.length > 0
             ? `\n\n[Resumo do lote: edicoes ${passedLabels} validadas OK — corrija apenas a(s) edicao(oes) com falha acima]`
             : "";
-        throw new Error(`${failures.join("\n\n")}${batchSummary}`);
+        const failedLabels = edits.flatMap((_, i) => passedEditNumbers.includes(i + 1) ? [] : [`#${i + 1}`]);
+        const instructions = "Corrija os trechos indicados e reenvie o lote completo, incluindo os blocos validados.";
+        throw new Error(`Blocos com falha: ${failedLabels.join(", ")}. ${instructions}\n\n${failures.join("\n\n")}${batchSummary}`);
       }
 
       await fs.writeFile(target, updated, "utf8");

@@ -12,6 +12,7 @@ import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import { tools } from "./tools.js";
 import { DevAgentOAuthProvider } from "./oauth.js";
 import { MCP_SERVER_VERSION, auditLogPath, auditToolCall } from "./audit.js";
+import { compactAuditFiles, configuredExpiredVersions } from "./audit-retention.js";
 import { McpMonitor, renderMonitorLoginHtml } from "./monitor.js";
 
 const PORT = Number(process.env.PORT ?? 3000);
@@ -38,7 +39,12 @@ const DATA_DIR = process.env.MCP_DATA_DIR
   : path.resolve(process.cwd(), "data");
 
 const monitor = new McpMonitor();
-void monitor.hydrateFromAuditFile(auditLogPath());
+const auditPath = auditLogPath();
+if (auditPath && configuredExpiredVersions.size > 0) {
+  const retention = await compactAuditFiles(auditPath, configuredExpiredVersions, true);
+  console.info("[audit-retention]", JSON.stringify(retention));
+}
+await monitor.hydrateFromAuditFile(auditPath);
 
 const oauthProvider = new DevAgentOAuthProvider(DATA_DIR, APPROVAL_PASSWORD, monitor);
 const mcpUrl = new URL("/mcp", PUBLIC_URL);

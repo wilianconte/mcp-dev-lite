@@ -31,10 +31,15 @@ Painel e autenticação
 Edições e métricas
 
 - Localize o arquivo com find_files ou search_code e leia o trecho atual com
-  read_file. Para consultar vários trechos ou arquivos, use read_files. Para
+  read_file. Para vários trechos, use read_files com offset/limit quando
+  souber as linhas. Em prévias parciais, passe o artifact_id do lote e o
+  offset/limit indicado na seção a read_command_output. Para
   builds e suítes longas, use start_command e acompanhe o job_id retornado
   com poll_command, passando next_offset na consulta seguinte.
-- Para um trecho, use edit_file. Para vários trechos do mesmo arquivo, use
+- Use git_overview para consultar raiz, branch, HEAD e mudanças locais.
+  Na próxima avaliação, compare a adoção com as inspeções Git via shell.
+- Para um trecho, use edit_file. Se a próxima mudança depender do resultado,
+  confira o resultado primeiro. Para trechos independentes conhecidos, use
   multi_edit_file com contexto suficiente para identificar cada ocorrência.
   Se um bloco falhar, releia a região e reenvie o lote completo. A ferramenta
   só grava depois que todos os blocos passam.

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm, writeFile, mkdir, readFile, stat } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import { tools, getInternalCacheStats } from '../dist/tools.js';
@@ -140,6 +141,68 @@ test('edit_file substitui texto literal sem interpretar padroes especiais de $',
     await rm(root, { recursive: true, force: true });
   }
 });
+test('read_files distribui a previa entre secoes e pagina cada omissao no artefato', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'mcp-batch-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const files = [];
+  for (let i = 0; i < 20; i++) {
+    const file = path.join(root, String(i));
+    await writeFile(file, i === 9 ? 'arquivo curto inteiro' : ('arquivo-' + i + '😀\n').repeat(1500));
+    files.push({ path: file });
+  }
+  const result = await tool('read_files').handler({ files });
+  const preview = textOf(result);
+  assert.ok(preview.length <= 30000);
+  assert.ok(preview.isWellFormed());
+  assert.match(preview, /arquivo curto inteiro/);
+  const single = await Promise.all(files.map(item => tool('read_file').handler(item)));
+  for (const [i, item] of files.entries()) {
+    const header = '=== [' + (i + 1) + '/20] ' + item.path + ' ===';
+    assert.ok(preview.includes(header), header);
+    const section = preview.split(header + '\n')[1].split('\n\n=== [')[0];
+    if (i === 9) continue;
+    const [, offset, omitted] = section.match(/\[read_command_output offset=(\d+) limit=(\d+)\]/);
+    const page = await tool('read_command_output').handler({ artifact_id: result._meta.artifact_id, offset: +offset, limit: +omitted });
+    const pageText = textOf(page);
+    const visible = section.split('\n[read_command_output')[0];
+    assert.ok(pageText.isWellFormed());
+    assert.equal(visible + pageText.slice(pageText.indexOf('\n\n') + 2), textOf(single[i]));
+  }
+});
+
+test('git_overview inspeciona worktrees, HEAD e nomes de arquivos sem alterar o indice', async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'mcp-git-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8' }).trim();
+  const overview = async (path, options = {}) => JSON.parse(textOf(await tool('git_overview').handler({ path, ...options })));
+  await assert.rejects(() => overview(dir));
+  git('init', '-q', '-b', 'principal');
+  assert.equal((await overview(dir)).head, null);
+  await writeFile(path.join(dir, 'antigo'), 'um\n');
+  git('add', 'antigo');
+  git('-c', 'user.name=Teste', '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'base');
+  const linked = path.join(dir, 'secundaria');
+  git('worktree', 'add', '-q', '--detach', linked);
+  assert.equal((await overview(linked)).branch, null);
+  git('worktree', 'remove', linked);
+  git('mv', 'antigo', 'com espaço');
+  await writeFile(path.join(dir, 'com espaço'), 'um\ndois\n');
+  await mkdir(path.join(dir, 'sub'));
+  await writeFile(path.join(dir, 'sub', 'outro\nnome'), 'tres');
+  const index = path.join(dir, '.git', 'index');
+  const before = await readFile(index);
+  const result = await overview(path.join(dir, 'sub'), { diff_summary: true });
+  assert.equal(result.root, dir);
+  assert.equal(result.branch, 'principal');
+  assert.equal(result.head, git('rev-parse', 'HEAD'));
+  assert.deepEqual(result.counts, { staged: 1, unstaged: 1, untracked: 1, conflicted: 0 });
+  assert.ok(result.files.some(f => f.path === 'com espaço' && f.previous_path === 'antigo' && f.index === 'R' && f.worktree === 'M'));
+  assert.ok(result.files.some(f => f.path === 'sub/outro\nnome'));
+  assert.match(result.diff_summary.unstaged, /1 insertion/);
+  assert.deepEqual(await readFile(index), before);
+  assert.equal((await overview(dir, { limit: 1 })).omitted, 1);
+});
+
 test('read_files le multiplos arquivos em paralelo e isola erro de arquivo inexistente', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'mcp-dev-test-'));
   try {

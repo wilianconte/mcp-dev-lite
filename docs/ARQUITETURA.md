@@ -78,7 +78,7 @@ Estado somente em memória:
 
 ### `src/tools.ts`
 
-Define o catálogo de 17 ferramentas, seus schemas Zod e os módulos internos de cache *zero-stale* e governança de jobs. Os handlers retornam `CallToolResult`, permitindo resultados textuais e multimodais.
+Define o catálogo de 18 ferramentas, seus schemas Zod e os módulos internos de cache *zero-stale* e governança de jobs. Os handlers retornam `CallToolResult`, permitindo resultados textuais e multimodais.
 
 Os grupos principais são:
 
@@ -92,7 +92,7 @@ Os grupos principais são:
 
 ### `src/monitor.ts`
 
-Mantém o rastreamento em tempo real das sessões MCP, transações (`tools/call`), alertas de inatividade e motor de KPI's qualitativos (`/logs/kpis`), hidratando o histórico inicial a partir da cauda (últimos 25 MiB, incluindo `audit.jsonl.1` rotacionado) do arquivo JSONL de auditoria (`data/audit.jsonl`) e transmitindo atualizações ao vivo via Server-Sent Events (`/logs/stream`) para o painel web em `/logs`. O snapshot informa `history.hydrationStatus` e `hydratedAuditEntries`, e os eventos distinguem sucesso, erro de ferramenta, saída de comando não zero, timeout, limite de saída e cancelamento. Inclui o `KpiWindowComputationCache`, que memoriza as métricas computadas por janela (`v1.4.3`..`v1.5.3`) indexadas pelo contador monotônico `kpiMutationSeq`.
+Mantém o rastreamento em tempo real das sessões MCP, transações (`tools/call`), alertas de inatividade e motor de KPI's qualitativos (`/logs/kpis`), hidratando o histórico inicial a partir da cauda (últimos 25 MiB, incluindo `audit.jsonl.1` rotacionado) do arquivo JSONL de auditoria (`data/audit.jsonl`) e transmitindo atualizações ao vivo via Server-Sent Events (`/logs/stream`) para o painel web em `/logs`. O snapshot informa `history.hydrationStatus` e `hydratedAuditEntries`, e os eventos distinguem sucesso, erro de ferramenta, saída de comando não zero, timeout, limite de saída e cancelamento. Inclui o `KpiWindowComputationCache`, que memoriza as métricas computadas por janela (`v1.4.3`..`v1.5.4`) indexadas pelo contador monotônico `kpiMutationSeq`.
 
 ### `src/output-store.ts`
 

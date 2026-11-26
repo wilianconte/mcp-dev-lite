@@ -2,7 +2,7 @@
 
 O objetivo original — disponibilizar por MCP capacidades de desenvolvimento da VM para clientes autorizados — está implementado.
 
-A versão atual é `1.5.3`. As prioridades anteriores de auditoria, testes de integração e validação de proxy foram concluídas.
+A versão atual é `1.5.4`. Na próxima revisão, compare o uso de `git_overview`, as releituras após prévias parciais e as edições consecutivas do mesmo arquivo com a amostra da 1.5.3. As prioridades anteriores de auditoria, testes de integração e validação de proxy foram concluídas.
 
 ## Próximas prioridades
 

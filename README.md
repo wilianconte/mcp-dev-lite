@@ -7,7 +7,7 @@ Servidor **MCP (Model Context Protocol)** via **Streamable HTTP** que dá a um a
 A documentação completa está organizada em [`docs/README.md`](docs/README.md).
 
 - [`docs/ARQUITETURA.md`](docs/ARQUITETURA.md) — componentes, autenticação, sessões, cache zero-stale, persistência e fluxos.
-- [`docs/FERRAMENTAS.md`](docs/FERRAMENTAS.md) — contrato das 17 ferramentas MCP, matriz de decisão e padrões de uso.
+- [`docs/FERRAMENTAS.md`](docs/FERRAMENTAS.md) — contrato das 18 ferramentas MCP, matriz de decisão e padrões de uso.
 - [`docs/OPERACAO.md`](docs/OPERACAO.md) — runbook, variáveis de ambiente e diagnóstico.
 - [`docs/SEGURANCA.md`](docs/SEGURANCA.md) — fronteiras de confiança, riscos e hardening.
 - [`docs/DESENVOLVIMENTO.md`](docs/DESENVOLVIMENTO.md) — estrutura do código, testes e workflow de alteração.
@@ -39,10 +39,11 @@ mcp-dev-agent  (Express + Streamable HTTP, porta 3000)
 - **Proxy:** `trust proxy=loopback` por padrão, adequado ao `cloudflared` local; outras topologias podem ajustar `MCP_TRUST_PROXY`.
 - **Painel web:** abra `/logs` no navegador. Sem sessão, o servidor redireciona para `/logs/login`, que valida o mesmo `MCP_AUTH_TOKEN` no servidor e cria um cookie administrativo temporário.
 
-## Ferramentas expostas (17 ferramentas)
+## Ferramentas expostas (18 ferramentas)
 
 | Ferramenta | O que faz |
 |---|---|
+| `git_overview` | Consulta raiz do worktree, branch, HEAD e mudanças no índice e nos arquivos locais. Aceita `diff_summary` para incluir estatísticas. |
 | `stat_path` | Verifica a existência, tipo (`file`, `directory`, `symlink`, `missing`), tamanho e `mtime` de 1 a 30 caminhos em uma única chamada sem gerar erro `ENOENT` (com sugestões automáticas de nomes similares). |
 | `find_files` | Localiza caminhos de arquivos ou worktrees rapidamente por substring ou glob (`rg --files`) com poda inteligente de worktrees, fallback `--no-ignore-vcs` para `.sdd`/`.superpowers` e listagem de `matching_directories`. |
 | `search_code` | Busca código com `ripgrep` (`rg`) nativo sem subir bash, ignorando `node_modules`/`.git`/`.next`/`dist` por padrão, com auto-detecção de colchetes literais (`[ ]`) e fallback automático para texto literal se o regex for inválido. |
@@ -125,7 +126,7 @@ O Copilot Studio consome MCP através de uma **tool/custom connector** apontando
 2. **Server URL:** a URL HTTPS pública que aponta para `/mcp` (ex.: `https://seu-host/mcp`).
 3. **Autenticação:** tipo **API Key** / cabeçalho, com header `Authorization` e valor `Bearer <seu MCP_AUTH_TOKEN>`. Guarde o token no cofre/variável de ambiente do connector, nunca no prompt.
 4. Salve e **publique** o connector; adicione a tool ao agente.
-5. As 17 ferramentas aparecem para o agente, que passa a decidir sozinho quando chamar `find_files`, `search_code`, `read_files`, `multi_edit_file`, `run_command`, `start_command`, etc.
+5. As 18 ferramentas aparecem para o agente, que passa a decidir sozinho quando chamar `find_files`, `search_code`, `read_files`, `multi_edit_file`, `run_command`, `start_command`, etc.
 
 > Observação: o suporte a MCP no Copilot Studio evolui rápido. Se a UI não oferecer MCP nativo na sua região/licença, crie um **custom connector** com uma spec OpenAPI que descreva o endpoint `/mcp` (Streamable HTTP) e o header `Authorization`.
 

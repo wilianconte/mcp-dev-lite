@@ -4,7 +4,8 @@ import { existsSync, readFileSync, readdirSync, statSync, promises as fs } from 
 import path from "node:path";
 import os from "node:os";
 import { z } from "zod";
-import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import { gitOverview } from "./git-overview.js";
+import type { CallToolResult, ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
 import {
   DEFAULT_OUTPUT_PAGE_CHARS,
   readTextArtifact,
@@ -1297,10 +1298,36 @@ function resolvePath(p: string): string {
   return resolved;
 }
 
-async function commandResult(fullOutput: string): Promise<CallToolResult> {
+function batchPreview(sections: string[]): string {
+  // Reserve space for pagination markers and the shared artifact footer.
+  let remaining = PREVIEW_EDGE_CHARS * 2;
+  const sizes = sections.map((section, index) => ({ index, length: section.length }));
+  sizes.sort((a, b) => a.length - b.length);
+  const budgets: number[] = [];
+  for (const [i, { index, length }] of sizes.entries()) {
+    const budget = Math.min(length, Math.floor(remaining / (sizes.length - i)));
+    budgets[index] = budget;
+    remaining -= budget;
+  }
+
+  let offset = 0;
+  return sections.map((section, i) => {
+    const start = offset;
+    offset += section.length + 2; // sections are joined with two newlines in the artifact
+    let visible = budgets[i];
+    if (visible === section.length) return section;
+    // Keep supplementary characters intact at the preview/artifact boundary.
+    const firstHidden = section.charCodeAt(visible);
+    if (firstHidden >= 0xdc00 && firstHidden <= 0xdfff) visible--;
+    const limit = Math.min(section.length - visible, DEFAULT_OUTPUT_PAGE_CHARS);
+    return section.slice(0, visible) + `\n[read_command_output offset=${start + visible} limit=${limit}]`;
+  }).join("\n\n");
+}
+
+async function commandResult(fullOutput: string, sections?: string[]): Promise<CallToolResult> {
   if (fullOutput.length <= MAX_PREVIEW_CHARS) return textResult(fullOutput);
   const artifact = await storeTextArtifact(fullOutput);
-  const preview = previewText(fullOutput).text;
+  const preview = sections ? batchPreview(sections) : previewText(fullOutput).text;
   const result = textResult(
     `${preview}\n\n` +
       `[saida completa preservada]\n` +
@@ -2570,6 +2597,7 @@ export interface ToolDef {
   title: string;
   description: string;
   schema: z.ZodRawShape;
+  annotations?: ToolAnnotations;
   handler: (args: Record<string, unknown>) => Promise<CallToolResult>;
 }
 
@@ -2578,13 +2606,13 @@ export const tools: ToolDef[] = [
     name: "run_command",
     title: "Executar comando",
     description:
-      "Executa um comando de shell curto (<30s) na VM (bash), como git status, git diff, gh pr view ou scripts rapidos. " +
+      "Executa um comando de shell curto (<30s) na VM (bash), como git diff detalhado, gh pr view ou scripts rapidos. " +
       "IMPORTANTE: (1) Para buscar texto/regex em arquivos, use SEMPRE search_code; para localizar arquivos por nome/glob, use SEMPRE find_files. " +
       "(2) Para ler arquivos, prefira read_file (1 arquivo) ou read_files (2 a 20 arquivos) em vez de cat/head/tail/sed. " +
       "(3) Para comandos demorados (>30s como builds, testes, deploys, npm install, gh run watch, pipelines encadeados com && ou invocacao de subagentes CLI como agy), use SEMPRE start_command + poll_command para evitar timeouts. " +
       `Saidas acima de ${MAX_PREVIEW_CHARS} caracteres sao preservadas como artefato temporario e podem ser lidas integralmente com read_command_output.`,
     schema: {
-      command: z.string().describe("Comando de shell completo a executar, ex: 'git status -sb' ou 'gh pr list'."),
+      command: z.string().describe("Comando de shell completo a executar, ex: 'gh pr list'."),
       cwd: z
         .string()
         .optional()
@@ -2933,7 +2961,7 @@ export const tools: ToolDef[] = [
     title: "Ler multiplos arquivos em lote",
     description:
       "Le multiplos arquivos (ate 20 arquivos ou multiplas faixas offset/limit do mesmo arquivo) em paralelo em uma unica chamada. " +
-      "Prefira esta ferramenta sempre que precisar inspecionar 2 ou mais arquivos ou 2 ou mais trechos distantes de um mesmo arquivo grande de uma vez, substituindo multiplas chamadas de read_file ou comandos bash com sed/head/tail/cat.",
+      "Para trechos conhecidos, informe offset/limit. Em lotes grandes cada secao tem uma previa. Continue no artifact_id usando read_command_output com o offset/limit indicado na secao.",
     schema: {
       files: z
         .array(
@@ -2963,7 +2991,7 @@ export const tools: ToolDef[] = [
           }
         }),
       );
-      return commandResult(sections.join("\n\n"));
+      return commandResult(sections.join("\n\n"), sections);
     },
   },
 
@@ -3467,7 +3495,7 @@ export const tools: ToolDef[] = [
     title: "Editar arquivo",
     description:
       "Substitui um trecho de texto exato dentro de um arquivo. old_string deve ser unico no arquivo, a menos que replace_all seja true. " +
-      "DICA: se precisar alterar 2 ou mais trechos diferentes do mesmo arquivo, prefira multi_edit_file para aplicar todas as mudancas em uma unica chamada atomica.",
+      "Agrupe trechos independentes ja conhecidos com multi_edit_file. Use edicoes separadas quando a proxima depender da leitura do resultado.",
     schema: {
       path: z.string().describe("Caminho do arquivo a editar."),
       old_string: z.string().describe("Texto exato a ser substituido (incluindo indentacao)."),
@@ -3535,7 +3563,7 @@ export const tools: ToolDef[] = [
     description:
       "Aplica multiplas substituicoes exatas (old_string -> new_string) em sequencia no mesmo arquivo de forma atomica " +
       "(uma unica leitura e gravacao). Se qualquer substituicao falhar, o arquivo nao e modificado. " +
-      "Prefira esta ferramenta sempre que precisar fazer 2 ou mais alteracoes no mesmo arquivo.",
+      "Agrupe alteracoes conhecidas do mesmo arquivo com contexto unico em cada bloco. Se falhar, releia o trecho indicado, ajuste o bloco e reenvie o lote inteiro.",
     schema: {
       path: z.string().describe("Caminho do arquivo a editar."),
       edits: z
@@ -3693,6 +3721,22 @@ export const tools: ToolDef[] = [
       return textResult(
         `Arquivo editado: ${target} (${edits.length} bloco(s) aplicados, ${totalReplacements} substituicao(oes) no total).`,
       );
+    },
+  },
+
+  {
+    name: "git_overview",
+    title: "Inspecionar worktree Git",
+    annotations: { readOnlyHint: true },
+    description: "Consulta a raiz, branch, HEAD e arquivos staged, unstaged, untracked ou em conflito. limit limita os caminhos e preserva as contagens totais. diff_summary inclui estatisticas curtas do diff.",
+    schema: {
+      path: z.string().min(1).describe("Diretorio do worktree ou subdiretorio."),
+      limit: z.number().int().min(1).max(500).optional().describe("Maximo de caminhos retornados. Padrao: 50."),
+      diff_summary: z.boolean().optional().describe("Incluir git diff --shortstat do indice e da arvore de trabalho."),
+    },
+    handler: async (args) => {
+      const overview = await gitOverview(resolvePath(args.path as string), (args.limit as number | undefined) ?? 50, args.diff_summary === true);
+      return commandResult(JSON.stringify(overview, null, 2));
     },
   },
 

@@ -96,7 +96,7 @@ A simulação usa os arquivos `audit.jsonl` e `audit.jsonl.1` definidos por
 `MCP_AUDIT_LOG_PATH` ou `MCP_DATA_DIR`. Após o build, execute
 `node scripts/preview-audit-retention.mjs 3` com a configuração da instância.
 O relatório mostra as linhas e os bytes elegíveis por arquivo. O número inclui
-a versão atual. Na 1.5.3, três versões correspondem a 1.5.3, 1.5.2 e 1.5.1.
+a versão atual. Na 1.5.4, três versões correspondem a 1.5.4, 1.5.3 e 1.5.2.
 
 Para aplicar a política aprovada, configure `MCP_AUDIT_RETAIN_VERSIONS` na
 unidade **mcp-dev-lite-agent.service** com a quantidade escolhida (mínimo 2).
@@ -120,7 +120,7 @@ Exemplo esperado:
 ```json
 {
   "status": "ok",
-  "version": "1.5.3"
+  "version": "1.5.4"
 }
 ```
 

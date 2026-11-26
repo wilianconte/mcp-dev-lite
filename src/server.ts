@@ -60,6 +60,7 @@ const toolDescriptors = tools.map((tool) => ({
     title: tool.title,
     description: tool.description,
     inputSchema: tool.schema,
+    annotations: tool.annotations,
   },
 }));
 
@@ -69,12 +70,12 @@ function buildServer(context: AuditRequestContext = {}): McpServer {
     { name: "mcp-dev-agent", version: MCP_SERVER_VERSION },
     {
       instructions:
-        "Servidor de desenvolvimento na VM (17 ferramentas). Siga estas diretrizes de escolha de ferramentas para maxima performance:\n" +
+        `Servidor de desenvolvimento na VM (${tools.length} ferramentas). Use as ferramentas conforme a tarefa:\n` +
         "1. LOCALIZACAO E EXISTENCIA DE CAMINHOS: Para checar se 1 ou mais arquivos/diretorios existem (sem erro ENOENT), use stat_path (ou read_file com allow_missing=true). Use find_files para localizar arquivos ou worktrees por nome, substring ou glob, aceitando alternancia com '|' (ex.: pattern='sidebar', pattern='*inbox*|*media*|*.spec.ts', max_depth=1..10; tambem lista diretorios de topo correspondentes e busca automaticamente em .sdd/.superpowers) e list_directory (com pattern opcional para filtrar por nome/glob e max_depth de 1 a 4) para explorar a estrutura de pastas. Nunca use find/ls/test via run_command.\n" +
         "2. BUSCA EM CODIGO: Use SEMPRE search_code (ripgrep nativo) para buscar texto/regex dentro de arquivos. Passe o path mais especifico possivel (ex.: '/root/repos/app/src') e use fixed_strings=true ao buscar trechos literais com (), {}, [] ou $.\n" +
-        "3. LEITURA DE ARQUIVOS: Para 1 arquivo use read_file (use allow_missing=true se o arquivo puder nao existir); para 2 a 20 arquivos (ou 2 ou mais faixas offset/limit distantes do mesmo arquivo grande) use read_files em lote (leitura paralela). Evite cat/head/tail/sed via run_command. Arquivos binarios sao bloqueados automaticamente.\n" +
-        "4. EDICAO DE ARQUIVOS: Para alterar 1 trecho use edit_file; para alterar 2 ou mais trechos no mesmo arquivo use multi_edit_file (atomico); para criar/sobrescrever o arquivo inteiro use write_file.\n" +
-        "5. COMANDOS CURTOS VS LONGOS: Use run_command apenas para operacoes rapidas (<30s, como git status, git diff, gh pr view). Para builds, suites de teste, deploys, instalacoes, gh run watch (use 'gh run watch <id> --interval 15'), pipelines encadeados (lint && build && test) ou invocacao de subagentes CLI (agy), use SEMPRE start_command seguido de poll_command passando offset=next_offset da chamada anterior e wait_ms=60000..180000 (use 120000..180000 para agy, vitest, playwright, gh run watch e builds longos) para aguardar apenas novas linhas (stdout/stderr) sem polling excessivo.\n" +
+        "3. LEITURA DE ARQUIVOS: Para 1 arquivo use read_file (use allow_missing=true se o arquivo puder nao existir); para varios arquivos ou faixas use read_files. Passe offset/limit quando conhecer as linhas. Se uma secao tiver previa parcial, use read_command_output com o artifact_id do lote e o offset/limit da secao.\n" +
+        "4. EDICAO DE ARQUIVOS: Agrupe trechos independentes conhecidos do mesmo arquivo com multi_edit_file e use contexto unico. Se falhar, releia o trecho indicado e reenvie o lote completo corrigido. Use edit_file para um trecho ou quando a proxima mudanca depender do resultado. Para criar/sobrescrever o arquivo inteiro use write_file.\n" +
+        "5. COMANDOS CURTOS VS LONGOS: Para raiz, branch, HEAD e estado dos arquivos use git_overview (diff_summary para estatisticas). Use run_command para operacoes rapidas como git diff detalhado ou gh pr view. Para builds, suites de teste, deploys, instalacoes, gh run watch (use 'gh run watch <id> --interval 15'), pipelines encadeados (lint && build && test) ou invocacao de subagentes CLI (agy), use SEMPRE start_command seguido de poll_command passando offset=next_offset da chamada anterior e wait_ms=60000..180000 (use 120000..180000 para agy, vitest, playwright, gh run watch e builds longos) para aguardar apenas novas linhas (stdout/stderr) sem polling excessivo.\n" +
         "6. SAIDAS GRANDES E IMAGENS: Saidas >30k chars geram artifact_id (retido por 24h) para leitura paginada via read_command_output. Para screenshots/imagens (PNG/JPEG/GIF/WebP), use read_image (ImageContent MCP nativo).",
     },
   );

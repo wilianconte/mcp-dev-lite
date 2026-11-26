@@ -1,11 +1,12 @@
 # Ferramentas MCP e Guia de Orientação de Uso
 
-A versão `1.5.3` expõe **17 ferramentas**. O catálogo é definido em `src/tools.ts`, registrado dinamicamente pelo servidor em `src/server.ts` e acompanhado por instruções de protocolo (`instructions`) enviadas automaticamente no handshake `initialize`.
+A versão `1.5.4` expõe **18 ferramentas**. O catálogo é definido em `src/tools.ts`, registrado dinamicamente pelo servidor em `src/server.ts` e acompanhado por instruções de protocolo (`instructions`) enviadas automaticamente no handshake `initialize`.
 
 ## Visão geral
 
 | Ferramenta | Categoria | Efeito colateral | Quando usar |
 |---|---|---|---|
+| `git_overview` | Inspeção Git | Não | Consultar raiz do worktree, branch, HEAD e mudanças locais em uma chamada. |
 | `stat_path` | Metadados e existência | Não | Verificar existência, tipo (`file`, `directory`, `symlink`, `missing`), tamanho e `mtime` de 1 a 30 caminhos sem risco de erro `ENOENT`. |
 | `find_files` | Descoberta de arquivos/worktrees (`rg --files`) | Não | Localizar arquivos ou diretórios de worktree por nome, substring ou padrão glob (`*.tsx`, `sidebar`, `.sdd/ledger.md`) sem ler o conteúdo interno. |
 | `search_code` | Busca nativa (`rg`) | Não | Localizar símbolos, imports, textos, checkboxes (`[ ]`) ou regex dentro de arquivos sem subir shell. |
@@ -19,7 +20,7 @@ A versão `1.5.3` expõe **17 ferramentas**. O catálogo é definido em `src/too
 | `move_file` | Filesystem | Sim | Mover ou renomear arquivo/diretório. |
 | `make_directory` | Filesystem | Sim | Criar diretório recursivamente (`mkdir -p`). |
 | `delete_path` | Filesystem | Sim, irreversível | Excluir arquivo ou diretório (`recursive=true` para árvores não vazias). |
-| `run_command` | Shell síncrono | Sim | Comandos rápidos (< 15-30s) como `git status`, `git diff`, linters rápidos (com auto-promoção para background job em `agy --print` longos). |
+| `run_command` | Shell síncrono | Sim | Comandos rápidos (< 15-30s) como `git diff` detalhado e linters rápidos (com auto-promoção para background job em `agy --print` longos). |
 | `read_command_output` | Leitura de artefato | Não | Paginar saídas grandes (> 30k chars) geradas por `run_command`, `start_command`, `search_code` ou `find_files`. |
 | `start_command` | Shell assíncrono | Sim | Iniciar comandos longos (> 15-30s: builds, suítes E2E/Playwright, deploys, subagentes CLI) com coalescência automática de comandos idênticos em execução. |
 | `poll_command` | Shell assíncrono | Não (exceto `kill=true`) | Consultar status/stdout incremental (`offset=next_offset`), com fallback para job único ativo ou recém-concluído não consultado, ou encerrar job iniciado por `start_command`. |
@@ -140,19 +141,24 @@ Use o modo por caracteres para JSON minificado, bundles, logs com linhas muito l
 
 ---
 
+### `git_overview`
+
+Passe `path` com um worktree ou subdiretório. O JSON inclui `root`, `branch` (nulo em HEAD destacado), `head` (nulo antes do primeiro commit), `counts`, `files` e `omitted`. Cada arquivo inclui `path` relativo à raiz e os códigos Git `index` e `worktree`. Renomeações incluem `previous_path`. Conflitos e arquivos não rastreados têm contagens próprias. `limit` aceita de 1 a 500 caminhos (padrão 50). `diff_summary=true` acrescenta as estatísticas curtas do índice e da árvore de trabalho.
+
 ### `read_files`
 
 Lê múltiplos arquivos de texto UTF-8 (de 1 a 20 arquivos) em uma única chamada.
 
 Entradas:
 
-- `files`: lista de 1 a 20 objetos `{ path, offset?, limit? }`.
+- `files`: lista de 1 a 20 objetos `{ path, offset?, limit?, char_offset?, char_limit? }`.
 
 Comportamento:
 
 - Lê todos os arquivos em paralelo (aplicando a mesma proteção contra binários e limite `MCP_MAX_TEXT_FILE_BYTES` de `read_file`);
 - Se um dos arquivos não existir ou falhar, retorna `status: error` apenas naquele item sem abortar a leitura dos demais;
-- Retorna cada arquivo com cabeçalho `[i/total]`, `path`, `size_bytes`, `lines`, `has_more` e `next_offset`.
+- Cada seção identifica o arquivo e a faixa lida. Quando souber as linhas, envie `offset` e `limit`.
+- Em lotes acima de 30 mil caracteres, cada seção recebe espaço na prévia. Para recuperar a parte omitida da seção, use `read_command_output` com o `artifact_id` do lote e o `offset` e `limit` indicados. O artefato preserva as seções na ordem do pedido. Para ler além da faixa original, use a paginação do arquivo.
 
 ---
 
@@ -318,7 +324,7 @@ Exclui arquivo ou diretório (`path`, `recursive` padrão `false`). Operação i
 
 ### 2. Realizar alterações seguras em código
 1. Leia o trecho exato com `read_file` ou `read_files`;
-2. Use `edit_file` (1 mudança) ou `multi_edit_file` (várias mudanças no mesmo arquivo);
+2. Agrupe mudanças independentes conhecidas com `multi_edit_file` e contexto único em cada bloco. Em caso de falha, releia o trecho indicado e reenvie o lote completo. Use `edit_file` quando a próxima edição depender do resultado.
 3. Valide com `run_command` (se o typecheck/teste for rápido) ou `start_command` + `poll_command` (se o build/teste demorar mais de 15-30s).
 
 ### 3. Auditoria visual / UX
@@ -335,5 +341,5 @@ O painel em tempo real em `/logs` possui 4 abas:
 3. **Alertas**: watchdog configurável de inatividade com alerta sonoro via Web Audio API e histórico de incidentes.
 4. **KPI's (`#kpis` / `GET /logs/kpis`)**:
    - **Termômetro de Massa Crítica**: acompanha os 4 pilares para reavaliação estatística (`>= 1.500` chamadas totais, `>= 200` edições `edit_file` + `multi_edit_file`, `>= 80` chamadas `poll_command`, ou critério híbrido de `7 dias` com mínimo de `1.000` chamadas), classificando em `COLETA_INICIAL`, `PRELIMINAR` (`>= 500` calls, `>= 75` edições, `>= 30` polls) ou `PRONTA`.
-   - **6 Scorecards Qualitativos com comparativo de baseline (`v1.5.3` vs `v1.5.2`)**: Confiabilidade Global (`>= 99%`), Qualidade de Edição e Auto-Recuperação sem `read_file` (*Self-Heal*), Eficiência de Jobs e Polling (`wait_ms >= 60s`), Higiene de Ambiente e Ferramentas Nativas (`NVM manual = 0`), Economia de Contexto e Batching, e Latência Nativa Local (`p50`/`p95` + telemetria de hits dos Caches Zero-Stale).
+   - **6 Scorecards Qualitativos com comparativo de baseline (`v1.5.4` vs `v1.5.3`)**: Confiabilidade Global (`>= 99%`), Qualidade de Edição e Auto-Recuperação sem `read_file` (*Self-Heal*), Eficiência de Jobs e Polling (`wait_ms >= 60s`), Higiene de Ambiente e Ferramentas Nativas (`NVM manual = 0`), Economia de Contexto e Batching, e Latência Nativa Local (`p50`/`p95` + telemetria de hits dos Caches Zero-Stale).
    - **Tabela por Ferramenta e Diagnóstico de Erros/Anti-Padrões**: detalha volume, taxas de erro, latências `p50/p95`, payload médio e assinaturas residuais.

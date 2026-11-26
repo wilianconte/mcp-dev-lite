@@ -62,8 +62,8 @@ O armazenamento temporário usa:
 - diretório `0700`;
 - arquivos `0600`;
 - UUID como identificador;
-- TTL de 1 hora;
-- limite de 50 artefatos.
+- validade de até 24 horas
+- limite de 250 artefatos.
 
 ### Execução de processos
 

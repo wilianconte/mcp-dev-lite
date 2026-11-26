@@ -8,10 +8,10 @@ A documentação completa está organizada em [`docs/README.md`](docs/README.md)
 
 - [`docs/ARQUITETURA.md`](docs/ARQUITETURA.md) — componentes, autenticação, sessões, cache zero-stale, persistência e fluxos.
 - [`docs/FERRAMENTAS.md`](docs/FERRAMENTAS.md) — contrato das 18 ferramentas MCP, matriz de decisão e padrões de uso.
-- [`docs/OPERACAO.md`](docs/OPERACAO.md) — runbook, variáveis de ambiente e diagnóstico.
+- [`docs/OPERACAO.md`](docs/OPERACAO.md) — operação da unidade Lite, retenção e registro da publicação 1.5.4.
 - [`docs/SEGURANCA.md`](docs/SEGURANCA.md) — fronteiras de confiança, riscos e hardening.
 - [`docs/DESENVOLVIMENTO.md`](docs/DESENVOLVIMENTO.md) — estrutura do código, testes e workflow de alteração.
-- [`docs/AVALIACAO-TECNICA.md`](docs/AVALIACAO-TECNICA.md) — avaliação do estado atual e prioridades.
+- [`docs/AVALIACAO-TECNICA.md`](docs/AVALIACAO-TECNICA.md) — avaliação técnica da versão 1.5.1 e prioridades identificadas naquela revisão.
 - [`docs/DEPLOY-CLOUDFLARE.md`](docs/DEPLOY-CLOUDFLARE.md) — exposição via Cloudflare Tunnel.
 - `docs/CREDENCIAIS.local.md` — **secreto, fora do versionamento** (`.gitignore`): dados locais de produção, quando existir.
 
@@ -53,7 +53,7 @@ mcp-dev-agent  (Express + Streamable HTTP, porta 3000)
 | `multi_edit_file` | Aplica múltiplas substituições exatas no mesmo arquivo de forma atômica (com desambiguação *batch-aware* de ocorrências, normalização em 6 estágios e validação de todos os blocos de uma vez). |
 | `write_file` | Cria ou sobrescreve um arquivo (cria diretórios pais e invalida imediatamente o cache de leitura). |
 | `run_command` | Executa shell síncrono (bash) com `cwd`/`timeout` para comandos rápidos (< 15-30s) e auto-promoção para background job quando invocado com subagentes CLI longos (`agy --print`). Saídas grandes recebem prévia início + fim e `artifact_id`. |
-| `read_command_output` | Lê, por `offset`/`limit`, qualquer trecho de uma saída grande preservada por `run_command`, `start_command`, `search_code` ou `find_files`. |
+| `read_command_output` | Lê, por `offset`/`limit`, um trecho da saída preservada por uma ferramenta que retornou `artifact_id`, inclusive `read_files`. |
 | `start_command` | Inicia comando longo em background (builds, testes E2E/Playwright, deploys, subagentes CLI) com coalescência (re-attach) automática de processos idênticos em execução e limpeza de watchers órfãos. |
 | `poll_command` | Consulta status, lê novas saídas incrementais (`offset=next_offset`), corrige typos de `job_id`, faz fallback para job único ativo ou recém-concluído ainda não consultado e encerra (`kill=true`) um job iniciado por `start_command`. |
 | `read_image` | Lê PNG/JPEG/GIF/WebP e retorna **ImageContent MCP nativo** + path, MIME, bytes, dimensões quando detectáveis e SHA-256. |
@@ -68,8 +68,8 @@ mcp-dev-agent  (Express + Streamable HTTP, porta 3000)
 
 O servidor não força mais todo resultado de tool a virar uma única string. O contrato interno aceita um `CallToolResult` MCP completo, permitindo conteúdo multimodal.
 
-- Respostas textuais continuam limitando a **prévia** a aproximadamente 30 mil caracteres para proteger o contexto, mas o conteúdo completo de `run_command` é preservado temporariamente por até 1 hora (máximo de 50 artefatos no armazenamento temporário) e pode ser recuperado com `read_command_output`.
-- Quando uma prévia de comando precisa ser reduzida, ela preserva **início e fim** em vez de apenas cortar o final.
+- Acima de 30 mil caracteres, a prévia de comando mostra o início e o fim. Em `read_files`, cada arquivo recebe espaço na prévia. Para continuar uma seção, passe o `artifact_id` do lote e o `offset` e `limit` indicados a `read_command_output`.
+- Os artefatos ficam disponíveis por até 24 horas. Ao atingir 250 arquivos, o servidor descarta os mais antigos para abrir espaço.
 - `read_file` informa tamanho total e próximo offset; arquivos minificados podem ser navegados com `char_offset`/`char_limit`.
 - `read_image` envia os bytes como bloco `type: "image"`; não passe imagens via `base64` em `run_command`, porque isso desperdiça contexto e perde a semântica multimodal.
 - O limite padrão para uma imagem é 10 MiB e pode ser ajustado com `MCP_MAX_IMAGE_BYTES`.

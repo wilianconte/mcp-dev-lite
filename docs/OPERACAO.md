@@ -90,6 +90,12 @@ sudo systemctl restart mcp-dev-lite-agent.service
 
 O guia de túnel está em [`DEPLOY-CLOUDFLARE.md`](./DEPLOY-CLOUDFLARE.md).
 
+## Registro da publicação 1.5.4
+
+A unidade `mcp-dev-lite-agent.service` reiniciou em **26/11/2026 às 19h16 CET (18h16 UTC)**. O painel abriu a janela da 1.5.4 com zero chamadas. A auditoria manteve as 1.609 chamadas da 1.5.3, usada como referência, e as 2.057 da 1.5.2. O expurgo removeu 2.024 registros da 1.5.1. A comparação por hash confirmou a integridade dos registros retidos.
+
+Na origem, `/health` e o handshake autenticado confirmaram a 1.5.4. `tools/list` anunciou 18 ferramentas. Chamadas a `git_overview`, `read_files` e `read_command_output` confirmaram a consulta Git e a recuperação de uma seção parcial. O login respondeu `200` com `X-Robots-Tag: noindex`. No domínio público, o Cloudflare serviu seu próprio `robots.txt` e respondeu `403` à consulta automatizada ao login.
+
 ## Expurgo da auditoria local
 
 A simulação usa os arquivos `audit.jsonl` e `audit.jsonl.1` definidos por
@@ -262,11 +268,11 @@ Saídas grandes são armazenadas em:
 ${TMPDIR}/mcp-dev-agent-output
 ```
 
-O servidor remove artefatos com mais de 1 hora e limita o conjunto a 50 arquivos. O diretório é privado ao usuário do processo.
+Os artefatos expiram após 24 horas. O servidor mantém até 250 arquivos e remove os mais antigos quando precisa abrir espaço. O diretório é privado ao usuário do processo.
 
 ## Reinício seguro
 
-1. confirme que não há trabalho crítico em andamento;
+1. confira o `WorkingDirectory` da unidade Lite, as chamadas em andamento no painel e os processos no cgroup. Se houver processos filhos ativos, aguarde sua conclusão ou preserve-os antes de reiniciar.
 2. rode typecheck/testes quando houver mudança de código;
 3. reinicie o serviço;
 4. valide `/health`;
@@ -276,8 +282,8 @@ O servidor remove artefatos com mais de 1 hora e limita o conjunto a 50 arquivos
 Com systemd:
 
 ```bash
-sudo systemctl restart mcp-dev-agent
-systemctl status mcp-dev-agent --no-pager
+sudo systemctl restart mcp-dev-lite-agent.service
+systemctl status mcp-dev-lite-agent.service --no-pager
 ```
 
 ## Checklist operacional

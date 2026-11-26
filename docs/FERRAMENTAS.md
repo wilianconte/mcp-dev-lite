@@ -21,7 +21,7 @@ A versão `1.5.4` expõe **18 ferramentas**. O catálogo é definido em `src/too
 | `make_directory` | Filesystem | Sim | Criar diretório recursivamente (`mkdir -p`). |
 | `delete_path` | Filesystem | Sim, irreversível | Excluir arquivo ou diretório (`recursive=true` para árvores não vazias). |
 | `run_command` | Shell síncrono | Sim | Comandos rápidos (< 15-30s) como `git diff` detalhado e linters rápidos (com auto-promoção para background job em `agy --print` longos). |
-| `read_command_output` | Leitura de artefato | Não | Paginar saídas grandes (> 30k chars) geradas por `run_command`, `start_command`, `search_code` ou `find_files`. |
+| `read_command_output` | Leitura de artefato | Não | Paginar saídas grandes das ferramentas que retornam `artifact_id`, incluindo `read_files`. |
 | `start_command` | Shell assíncrono | Sim | Iniciar comandos longos (> 15-30s: builds, suítes E2E/Playwright, deploys, subagentes CLI) com coalescência automática de comandos idênticos em execução. |
 | `poll_command` | Shell assíncrono | Não (exceto `kill=true`) | Consultar status/stdout incremental (`offset=next_offset`), com fallback para job único ativo ou recém-concluído não consultado, ou encerrar job iniciado por `start_command`. |
 
@@ -233,7 +233,7 @@ Comportamento:
 
 ### `read_command_output`
 
-Lê uma página de uma saída grande preservada por `run_command`.
+Lê uma página do artefato identificado por `artifact_id`. Em `read_files`, o offset indicado em cada seção é relativo ao início do artefato do lote.
 
 Entradas:
 
@@ -243,7 +243,7 @@ Entradas:
 | `offset` | inteiro | `0` | >= 0 |
 | `limit` | inteiro | `30000` | `30000` |
 
-A resposta informa `total_chars`, `total_bytes`, `has_more` e `next_offset`. Artefatos expiram após 1 hora (máximo de 50 artefatos).
+A resposta informa `total_chars`, `total_bytes`, `has_more` e `next_offset`. Artefatos expiram em até 24 horas. O limite de 250 arquivos pode antecipar a remoção dos mais antigos.
 
 ---
 
@@ -265,7 +265,7 @@ Comportamento:
 - Se o comando terminar dentro de `wait_ms` (retornando no exato milissegundo em que o processo encerrar), já devolve `status: completed` e o resultado completo;
 - Se continuar rodando, devolve `job_id`, `status: running`, `process_alive: true`, `next_offset` e um `poll_hint` adaptativo orientando o próximo `poll_command`;
 - Finaliza imediatamente após o `exit` do processo `/bin/bash -c` (com janela de drenagem de `250ms` para pipes), mesmo que processos netos em background herdem descritores `stdout`/`stderr`;
-- Persiste snapshots em disco (`/tmp/mcp-dev-agent-jobs/<job_id>.json`) além do cache em memória (até 200 jobs com retenção de 2 horas), sobrevivendo a reinicializações do serviço.
+- Salva o estado do job em `MCP_JOB_STORE_DIR` para consulta após reiniciar o serviço. Jobs concluídos têm retenção de até 12 horas. Ao ultrapassar 500 jobs em memória, o servidor remove primeiro os concluídos mais antigos.
 
 ---
 

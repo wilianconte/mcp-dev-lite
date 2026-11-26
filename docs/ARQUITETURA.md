@@ -96,15 +96,15 @@ Mantém o rastreamento em tempo real das sessões MCP, transações (`tools/call
 
 ### `src/output-store.ts`
 
-Armazena temporariamente em disco a saída completa de comandos cujo resultado ultrapassa a prévia textual.
+Armazena a saída que a ferramenta preparou antes de reduzi-la à prévia textual. Em `read_files`, o artefato contém as seções na ordem solicitada, com as respectivas faixas de leitura.
 
 Características atuais:
 
 - diretório: `${TMPDIR}/mcp-dev-agent-output`;
 - arquivos com permissão `0600`;
 - diretório com permissão `0700`;
-- TTL de 1 hora;
-- máximo de 50 artefatos;
+- validade de até 24 horas
+- máximo de 250 artefatos
 - identificação por UUID.
 
 ## Fluxo de autenticação

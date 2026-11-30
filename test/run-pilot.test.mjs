@@ -94,7 +94,7 @@ test('lista incompleta é rejeitada e expurgo preserva série agregada sem recon
   setNow(base + 31 * DAY);
   const before = db.kpis('2026-10-01', '2026-10-02');
   assert.equal(before[0].day, '2026-10-01');
-  assert.match(before[0].version, /^1\.5\.7$/);
+  assert.match(before[0].version, /^1\.5\.8$/);
   assert.equal(before[0].runs, 1);
   assert.equal(before[0].rejected, 1);
   assert.equal(db.retention(false).rawRuns, 1);

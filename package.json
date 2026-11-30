@@ -1,6 +1,6 @@
 {
   "name": "mcp-dev-agent",
-  "version": "1.5.4",
+  "version": "1.5.7",
   "description": "Servidor MCP (Streamable HTTP) que expoe a um agente de IA as mesmas capacidades de desenvolvimento de um agente Claude Code: executar comandos, editar/mover/listar arquivos, usar node/npm/gh.",
   "type": "module",
   "bin": {
@@ -20,6 +20,7 @@
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
     "express": "^4.22.3",
+    "yaml": "^2.9.1",
     "zod": "^4.6.7"
   },
   "devDependencies": {

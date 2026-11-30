@@ -70,7 +70,7 @@ test('servidor integra auth, sessoes MCP, auditoria, proxy e OAuth PKCE', { time
   const auditPath = path.join(root, 'audit', 'audit.jsonl');
   const dataDir = path.join(root, 'data');
   await mkdir(path.dirname(auditPath), { mode: 0o700 });
-  const history = ['1.5.1', '1.5.2', '1.5.3'].map(version => JSON.stringify({
+  const history = ['1.5.2', '1.5.3', '1.5.4'].map(version => JSON.stringify({
     version, timestamp: new Date().toISOString(), event: 'mcp.tool_call', tool: 'read_file', args: {},
   }));
   await writeFile(auditPath + '.1', history.join('\n') + '\n', { mode: 0o600 });
@@ -91,6 +91,7 @@ test('servidor integra auth, sessoes MCP, auditoria, proxy e OAuth PKCE', { time
       MCP_DATA_DIR: dataDir,
       MCP_TRUST_PROXY: 'loopback',
       MCP_REQUEST_BODY_LIMIT: '1kb',
+      MCP_REQUIRE_CONTEXT_ID: 'true',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -103,7 +104,7 @@ test('servidor integra auth, sessoes MCP, auditoria, proxy e OAuth PKCE', { time
   try {
     const health = await waitForHealth(baseUrl, child);
     assert.equal(health.status, 'ok');
-    assert.equal(health.version, '1.5.4');
+    assert.equal(health.version, '1.5.7');
     assert.equal(health.tools, undefined, 'health nao deve enumerar ferramentas publicamente');
 
     const robots = await fetch(`${baseUrl}/robots.txt`, { redirect: 'manual' });
@@ -132,6 +133,14 @@ test('servidor integra auth, sessoes MCP, auditoria, proxy e OAuth PKCE', { time
     assert.match(malformedText, /SyntaxError|Unexpected end|entity.parse.failed/);
     assert.doesNotMatch(malformedText, /<html/i);
 
+    const missingContext = await mcpPost(
+      baseUrl,
+      staticToken,
+      { jsonrpc: '2.0', id: 2, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'missing-context', version: '1' } } },
+    );
+    assert.equal(missingContext.response.status, 400);
+    assert.match(missingContext.text, /context/i);
+
     const oversized = await fetch(`${baseUrl}/mcp`, {
       method: 'POST',
       headers: {
@@ -147,7 +156,7 @@ test('servidor integra auth, sessoes MCP, auditoria, proxy e OAuth PKCE', { time
     const initialized = await mcpPost(
       baseUrl,
       staticToken,
-      { jsonrpc: '2.0', id: 2, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'integration-test', version: '1' } } },
+      { jsonrpc: '2.0', id: 2, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'integration-test', version: '1' }, _meta: { 'com.criaelo/mcp-context-id': 'chat-context-static' } } },
       undefined,
       { 'x-forwarded-for': forwardedIp },
     );
@@ -157,7 +166,16 @@ test('servidor integra auth, sessoes MCP, auditoria, proxy e OAuth PKCE', { time
     const sessionId = initialized.response.headers.get('mcp-session-id');
     assert.ok(sessionId, 'initialize deve retornar mcp-session-id');
 
-    const listed = await mcpPost(baseUrl, staticToken, { jsonrpc: '2.0', id: 3, method: 'tools/list', params: {} }, sessionId);
+    const conflictingContext = await mcpPost(
+      baseUrl,
+      staticToken,
+      { jsonrpc: '2.0', id: 3, method: 'tools/list', params: { _meta: { 'com.criaelo/mcp-context-id': 'chat-context-other' } } },
+      sessionId,
+    );
+    assert.equal(conflictingContext.response.status, 400);
+    assert.match(conflictingContext.text, /context/i);
+
+    const listed = await mcpPost(baseUrl, staticToken, { jsonrpc: '2.0', id: 4, method: 'tools/list', params: {} }, sessionId);
     assert.equal(listed.response.status, 200, listed.text);
     assert.equal(listed.body?.result?.tools?.length, 18);
     assert.equal(listed.body.result.tools.find(t => t.name === 'git_overview')?.annotations?.readOnlyHint, true);
@@ -165,7 +183,7 @@ test('servidor integra auth, sessoes MCP, auditoria, proxy e OAuth PKCE', { time
     const called = await mcpPost(
       baseUrl,
       staticToken,
-      { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'list_directory', arguments: { path: root, limit: 2 } } },
+      { jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'list_directory', arguments: { path: root, limit: 2 } } },
       sessionId,
     );
     assert.equal(called.response.status, 200, called.text);
@@ -178,6 +196,7 @@ test('servidor integra auth, sessoes MCP, auditoria, proxy e OAuth PKCE', { time
     assert.ok(callAudit, 'tools/call deve gerar registro de auditoria');
     assert.equal(callAudit.version, health.version);
     assert.equal(callAudit.session_id, sessionId);
+    assert.equal(callAudit.context_id, 'chat-context-static');
     assert.equal(callAudit.client_id, 'static-token');
     assert.equal(callAudit.remote_ip, forwardedIp, 'trust proxy loopback deve usar X-Forwarded-For do proxy local');
     assert.equal(callAudit.args.path, root);
@@ -250,6 +269,8 @@ test('servidor integra auth, sessoes MCP, auditoria, proxy e OAuth PKCE', { time
       baseUrl,
       tokens.access_token,
       { jsonrpc: '2.0', id: 5, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'oauth-test', version: '1' } } },
+      undefined,
+      { 'x-mcp-context-id': 'chat-context-oauth' },
     );
     assert.equal(oauthInitialized.response.status, 200, oauthInitialized.text);
     assert.ok(oauthInitialized.response.headers.get('mcp-session-id'));
@@ -290,7 +311,7 @@ test('servidor integra auth, sessoes MCP, auditoria, proxy e OAuth PKCE', { time
     const revokedUse = await mcpPost(
       baseUrl,
       refreshed.access_token,
-      { jsonrpc: '2.0', id: 6, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'revoked-test', version: '1' } } },
+      { jsonrpc: '2.0', id: 6, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'revoked-test', version: '1' }, _meta: { 'com.criaelo/mcp-context-id': 'chat-context-revoked' } } },
     );
     assert.equal(revokedUse.response.status, 401, 'access token revogado nao pode acessar /mcp');
 
@@ -346,6 +367,7 @@ test('servidor integra auth, sessoes MCP, auditoria, proxy e OAuth PKCE', { time
     assert.equal(loginRes.headers.get('location'), '/logs');
     const loginCookie = loginRes.headers.get('set-cookie');
     assert.match(loginCookie ?? '', /mcp_monitor_session=/);
+    assert.match(loginCookie ?? '', /Max-Age=86400/);
 
     const anonymousLogsApiRes = await fetch(`${baseUrl}/logs/api`);
     assert.equal(anonymousLogsApiRes.status, 401, '/logs/api sem credencial deve exigir autenticacao');
@@ -368,6 +390,7 @@ test('servidor integra auth, sessoes MCP, auditoria, proxy e OAuth PKCE', { time
       headers: { accept: 'text/html', cookie: loginCookie?.split(';', 1)[0] ?? '' },
     });
     assert.equal(logsHtmlRes.status, 200);
+    assert.match(logsHtmlRes.headers.get('set-cookie') ?? '', /Max-Age=86400/);
     const monitorCookie = loginCookie;
     assert.match(logsHtmlRes.headers.get('content-type') ?? '', /text\/html/);
     const logsHtml = await logsHtmlRes.text();
@@ -375,6 +398,10 @@ test('servidor integra auth, sessoes MCP, auditoria, proxy e OAuth PKCE', { time
     assert.match(logsHtml, /EventSource\('\/logs\/stream'\)/);
     assert.match(logsHtml, /id="tab-btn-alerts"/);
     assert.match(logsHtml, /id="tab-panel-alerts"/);
+    assert.match(logsHtml, /id="tab-btn-contexts"/);
+    assert.match(logsHtml, /id="tab-panel-contexts"/);
+    assert.match(logsHtml, /id="contexts-tbody"/);
+    assert.match(logsHtml, /data-tab="contexts"/);
     assert.match(logsHtml, /id="tab-btn-kpis"/);
     assert.match(logsHtml, /id="tab-panel-kpis"/);
     assert.match(logsHtml, /mcp_monitor_alert_cfg_v1/);
@@ -386,12 +413,12 @@ test('servidor integra auth, sessoes MCP, auditoria, proxy e OAuth PKCE', { time
     assert.equal(kpisRes.status, 200);
     const kpiReport = await kpisRes.json();
     assert.equal(kpiReport.currentVersion, health.version);
-    assert.equal(kpiReport.windowKey, 'v1.5.4');
-    assert.equal(kpiReport.compareKey, 'v1.5.3');
-    assert.deepEqual(Object.keys(kpiReport.versionCounts), ['1.5.4', '1.5.3', '1.5.2']);
-    assert.equal(kpiReport.baseline.reliability.totalCalls, 1);
+    assert.equal(kpiReport.windowKey, 'v1.5.7');
+    assert.equal(kpiReport.compareKey, 'v1.5.6');
+    assert.deepEqual(Object.keys(kpiReport.versionCounts), ['1.5.7', '1.5.6', '1.5.4']);
+    assert.equal(kpiReport.baseline.reliability.totalCalls, 0);
     assert.doesNotMatch(logsHtml, /option value="v1\.5\.1"/);
-    assert.equal(await readFile(auditPath + '.1', 'utf8'), history.slice(1).join('\n') + '\n');
+    assert.equal(await readFile(auditPath + '.1', 'utf8'), history.slice(2).join('\n') + '\n');
     assert.ok(kpiReport.current.reliability.totalCalls >= 1);
     assert.ok(kpiReport.cacheStats, 'kpiReport deve incluir estatisticas de cache zero-stale');
     assert.ok(kpiReport.auditWriteStats.writes >= 1, 'kpiReport deve incluir latencia e contagem de escrita da auditoria');
@@ -406,12 +433,35 @@ test('servidor integra auth, sessoes MCP, auditoria, proxy e OAuth PKCE', { time
     const snapshot = await logsApiRes.json();
     assert.equal(snapshot.server.name, 'mcp-dev-agent');
     assert.equal(snapshot.stats.activeSessions, 2);
+    assert.equal(snapshot.contexts.length, 3);
+    assert.ok(snapshot.contexts.some((context) => context.contextId === 'sem_contexto'));
+    const staticContext = snapshot.contexts.find((context) => context.contextId === 'chat-context-static');
+    assert.ok(staticContext, 'snapshot deve agrupar o contexto estatico');
+    assert.equal(staticContext.status, 'ativo');
+    assert.equal(staticContext.activeSessionCount, 1);
+    assert.ok(staticContext.totalCalls >= 1);
+    assert.equal(staticContext.lastTool, 'list_directory');
     assert.ok(snapshot.stats.totalToolCalls >= 1);
     assert.ok(snapshot.sessions.some((s) => s.sessionId === sessionId && s.clientName === 'integration-test'));
     const txTool = snapshot.transactions.find((t) => t.event === 'mcp.tool_call' && t.tool === 'list_directory');
     assert.ok(txTool, '/logs/api deve listar a transacao de list_directory');
     assert.equal(txTool.status, 'ok');
     assert.ok(txTool.result?.preview, 'transacao deve incluir preview sanitizado da saida');
+
+    const heartbeatRes = await fetch(`${baseUrl}/logs/heartbeat`, {
+      headers: { cookie: loginCookie?.split(';', 1)[0] ?? '' },
+    });
+    assert.equal(heartbeatRes.status, 200);
+    assert.deepEqual(await heartbeatRes.json(), { status: 'ok' });
+    assert.match(heartbeatRes.headers.get('set-cookie') ?? '', /Max-Age=86400/);
+    const afterHeartbeatSnapshot = await (await fetch(`${baseUrl}/logs/api`, {
+      headers: { cookie: loginCookie?.split(';', 1)[0] ?? '' },
+    })).json();
+    assert.equal(afterHeartbeatSnapshot.stats.totalToolCalls, snapshot.stats.totalToolCalls, 'heartbeat nao deve contar como tool call');
+    assert.equal(afterHeartbeatSnapshot.transactions.length, snapshot.transactions.length, 'heartbeat nao deve criar transacao');
+
+    const anonymousHeartbeatRes = await fetch(`${baseUrl}/logs/heartbeat`);
+    assert.equal(anonymousHeartbeatRes.status, 401, 'heartbeat sem cookie deve exigir autenticacao');
 
     // Testa stream SSE (/logs/stream) recebendo snapshot inicial + nova transacao em tempo real.
     const sseAbort = new AbortController();
@@ -436,6 +486,7 @@ test('servidor integra auth, sessoes MCP, auditoria, proxy e OAuth PKCE', { time
     };
 
     await readUntil((buf) => buf.includes('event: snapshot'));
+    assert.match(sseBuffer, /"contexts"/);
 
     await mcpPost(
       baseUrl,
@@ -445,6 +496,7 @@ test('servidor integra auth, sessoes MCP, auditoria, proxy e OAuth PKCE', { time
     );
 
     await readUntil((buf) => buf.includes('event: transaction') && buf.includes('"tool":"make_directory"') && buf.includes('"status":"ok"'));
+    assert.match(sseBuffer, /"contextId":"chat-context-static"/);
     sseAbort.abort();
 
     const logoutRes = await fetch(`${baseUrl}/logs/logout`, {

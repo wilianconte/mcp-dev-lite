@@ -20,6 +20,7 @@ const MAX_RECENT_CLOSED_SESSIONS = 50;
 const SSE_HEARTBEAT_MS = 15_000;
 const MAX_HYDRATE_KPI_BYTES = 25 * 1024 * 1024;
 const MAX_KPI_ENTRIES = 50_000;
+const CONTEXT_IDLE_TTL_MS = 5 * 60 * 1000;
 
 const CURRENT_KPI_WINDOW = `v${MCP_SERVER_VERSION}`;
 const BASELINE_KPI_WINDOW = `v${previousVersion}`;
@@ -58,6 +59,7 @@ export interface KpiCallEntry {
   manualNvmPath?: boolean;
   shellAntiPattern?: boolean;
   targetSummary?: string;
+  contextId?: string;
   sessionId?: string;
   clientId?: string;
   requestId?: string | number;
@@ -320,6 +322,7 @@ function buildKpiEntryFromAudit(parsed: Record<string, unknown>): KpiCallEntry |
     ...(manualNvmPath ? { manualNvmPath: true } : {}),
     ...(shellAntiPattern ? { shellAntiPattern: true } : {}),
     ...(targetSummary ? { targetSummary } : {}),
+    ...(typeof parsed.context_id === "string" ? { contextId: parsed.context_id } : {}),
     ...(typeof parsed.session_id === "string" ? { sessionId: parsed.session_id } : {}),
     ...(typeof parsed.client_id === "string" ? { clientId: parsed.client_id } : {}),
     ...((typeof parsed.request_id === "string" || typeof parsed.request_id === "number")
@@ -763,6 +766,7 @@ export type TransactionStatus = "running" | "ok" | "error";
 
 export interface SessionSnapshot {
   sessionId: string;
+  contextId?: string;
   clientId: string;
   clientName?: string;
   clientVersion?: string;
@@ -790,6 +794,7 @@ export interface TransactionRecord {
   event: string;
   status: TransactionStatus;
   tool?: string;
+  contextId?: string | null;
   sessionId?: string | null;
   requestId?: string | number | null;
   clientId?: string | null;
@@ -798,6 +803,24 @@ export interface TransactionRecord {
   args?: unknown;
   result?: ToolResultSummary;
   error?: string;
+}
+
+export type ContextStatus = "executando" | "ativo" | "ocioso" | "encerrado" | "sem_contexto";
+
+export interface ContextSnapshot {
+  contextId: string;
+  status: ContextStatus;
+  clientId: string | null;
+  sessionCount: number;
+  activeSessionCount: number;
+  sessionIds: string[];
+  inFlightCount: number;
+  totalCalls: number;
+  errorCount: number;
+  lastActivityAt: string | null;
+  lastActivityMs: number;
+  lastTool?: string;
+  lastOutcome?: string;
 }
 
 export interface MonitorStats {
@@ -823,6 +846,7 @@ export interface MonitorSnapshot {
     hydratedAuditEntries: number;
   };
   sessions: SessionSnapshot[];
+  contexts: ContextSnapshot[];
   transactions: TransactionRecord[];
   kpis?: KpiComparisonReport;
 }
@@ -833,7 +857,7 @@ export class McpMonitor {
   private readonly activeSessions = new Map<string, SessionSnapshot>();
   private readonly closedSessions: SessionSnapshot[] = [];
   private readonly transactions: TransactionRecord[] = [];
-  private readonly transactionsById = new Map<string, TransactionRecord>();
+  private readonly inFlightById = new Map<string, TransactionRecord>();
   private readonly kpiEntries: KpiCallEntry[] = [];
   private kpiMutationSeq = 0;
   private readonly kpiWindowCache = new Map<
@@ -963,6 +987,7 @@ export class McpMonitor {
               event: typeof parsed.event === "string" ? parsed.event : "mcp.tool_call",
               status: isErr ? "error" : "ok",
               tool: typeof parsed.tool === "string" ? parsed.tool : undefined,
+              contextId: typeof parsed.context_id === "string" ? parsed.context_id : null,
               sessionId: (parsed.session_id as string | null) ?? null,
               requestId: (parsed.request_id as string | number | null) ?? null,
               clientId: (parsed.client_id as string | null) ?? null,
@@ -993,10 +1018,8 @@ export class McpMonitor {
 
   private pushTransaction(record: TransactionRecord, broadcast = true): void {
     this.transactions.push(record);
-    this.transactionsById.set(record.id, record);
     while (this.transactions.length > this.maxTransactions) {
-      const removed = this.transactions.shift();
-      if (removed) this.transactionsById.delete(removed.id);
+      this.transactions.shift();
     }
     if (broadcast) {
       this.totalTransactionsSeen += 1;
@@ -1006,6 +1029,7 @@ export class McpMonitor {
 
   registerSession(params: {
     sessionId: string;
+    contextId?: string;
     clientId: string;
     clientName?: string;
     clientVersion?: string;
@@ -1017,6 +1041,7 @@ export class McpMonitor {
     const nowIso = new Date(now).toISOString();
     const snapshot: SessionSnapshot = {
       sessionId: params.sessionId,
+      contextId: params.contextId,
       clientId: params.clientId,
       clientName: params.clientName,
       clientVersion: params.clientVersion,
@@ -1076,9 +1101,99 @@ export class McpMonitor {
     return Array.from(this.activeSessions.values());
   }
 
+  getContextSnapshots(nowMs = Date.now()): ContextSnapshot[] {
+    type ContextAccumulator = {
+      contextId: string;
+      clientId: string | null;
+      sessionCount: number;
+      activeSessionCount: number;
+      sessionIds: Set<string>;
+      inFlightCount: number;
+      totalCalls: number;
+      transactionCallCount: number;
+      sessionErrorCount: number;
+      transactionErrorCount: number;
+      lastActivityMs: number;
+      lastTool?: string;
+      lastOutcome?: string;
+    };
+    const contexts = new Map<string, ContextAccumulator>();
+    const ensure = (contextId: string): ContextAccumulator => {
+      const existing = contexts.get(contextId);
+      if (existing) return existing;
+      const created: ContextAccumulator = {
+        contextId,
+        clientId: null,
+        sessionCount: 0,
+        activeSessionCount: 0,
+        sessionIds: new Set(),
+        inFlightCount: 0,
+        totalCalls: 0,
+        transactionCallCount: 0,
+        sessionErrorCount: 0,
+        transactionErrorCount: 0,
+        lastActivityMs: 0,
+      };
+      contexts.set(contextId, created);
+      return created;
+    };
+    const addSession = (session: SessionSnapshot): void => {
+      const context = ensure(session.contextId ?? "sem_contexto");
+      context.clientId ??= session.clientId;
+      context.sessionCount += 1;
+      if (session.status === "active") context.activeSessionCount += 1;
+      context.sessionIds.add(session.sessionId);
+      context.inFlightCount += session.inFlightCount;
+      context.totalCalls += session.totalCalls;
+      context.sessionErrorCount += session.errorCount;
+      if (session.lastActivityMs >= context.lastActivityMs) context.lastActivityMs = session.lastActivityMs;
+    };
+    for (const session of this.activeSessions.values()) addSession(session);
+    for (const session of this.closedSessions) addSession(session);
+    for (const transaction of this.transactions) {
+      const context = ensure(transaction.contextId ?? "sem_contexto");
+      if (transaction.category === "tool_call") context.transactionCallCount += 1;
+      context.clientId ??= transaction.clientId ?? null;
+      if (transaction.status === "error") context.transactionErrorCount += 1;
+      const activityMs = transaction.finishedAtMs ?? transaction.startedAtMs;
+      if (activityMs >= context.lastActivityMs) {
+        context.lastActivityMs = activityMs;
+        if (transaction.tool) context.lastTool = transaction.tool;
+        context.lastOutcome = transaction.result?.job_outcome ?? transaction.result?.outcome ?? transaction.status;
+      }
+    }
+    return [...contexts.values()].map((context): ContextSnapshot => {
+      const status: ContextStatus = context.contextId === "sem_contexto"
+        ? "sem_contexto"
+        : context.activeSessionCount === 0
+          ? "encerrado"
+          : context.inFlightCount > 0
+            ? "executando"
+            : nowMs - context.lastActivityMs <= CONTEXT_IDLE_TTL_MS
+              ? "ativo"
+              : "ocioso";
+      return {
+        contextId: context.contextId,
+        status,
+        clientId: context.clientId,
+        sessionCount: context.sessionCount,
+        activeSessionCount: context.activeSessionCount,
+        sessionIds: [...context.sessionIds],
+        inFlightCount: context.inFlightCount,
+        totalCalls: context.sessionCount > 0 ? context.totalCalls : context.transactionCallCount,
+        errorCount: context.sessionCount > 0 ? context.sessionErrorCount : context.transactionErrorCount,
+        lastActivityAt: context.lastActivityMs > 0 ? new Date(context.lastActivityMs).toISOString() : null,
+        lastActivityMs: context.lastActivityMs,
+        ...(context.lastTool ? { lastTool: context.lastTool } : {}),
+        ...(context.lastOutcome ? { lastOutcome: context.lastOutcome } : {}),
+      };
+    }).sort((a, b) => b.lastActivityMs - a.lastActivityMs);
+  }
+
   startToolCall(params: {
     tool: string;
     args: Record<string, unknown>;
+    contextId?: string;
     sessionId?: string;
     requestId?: string | number;
     clientId?: string;
@@ -1103,12 +1218,14 @@ export class McpMonitor {
       event: "mcp.tool_call",
       status: "running",
       tool: params.tool,
+      contextId: params.contextId ?? session?.contextId ?? null,
       sessionId: params.sessionId ?? null,
       requestId: params.requestId ?? null,
       clientId: params.clientId ?? session?.clientId ?? null,
       remoteIp: params.remoteIp ?? session?.remoteIp ?? null,
       args: sanitizeAuditValue(params.args),
     };
+    this.inFlightById.set(record.id, record);
     this.pushTransaction(record, true);
     if (session) {
       this.broadcast("session", { action: "update", session, stats: this.getStats() });
@@ -1120,9 +1237,10 @@ export class McpMonitor {
     id: string,
     outcome: { result?: CallToolResult; error?: unknown; finishedAtMs?: number },
   ): TransactionRecord | undefined {
-    const record = this.transactionsById.get(id);
+    const record = this.inFlightById.get(id);
     const finishedAtMs = outcome.finishedAtMs ?? Date.now();
     if (!record) return undefined;
+    this.inFlightById.delete(id);
 
     record.finishedAtMs = finishedAtMs;
     record.durationMs = Math.max(0, finishedAtMs - record.startedAtMs);
@@ -1158,6 +1276,7 @@ export class McpMonitor {
         args: record.args,
         result: record.result,
         error: record.error,
+        context_id: record.contextId,
         session_id: record.sessionId,
         request_id: record.requestId,
         client_id: record.clientId,
@@ -1167,7 +1286,9 @@ export class McpMonitor {
       }
     }
 
-    const session = record.sessionId ? this.activeSessions.get(record.sessionId) : undefined;
+    const session = record.sessionId
+      ? this.activeSessions.get(record.sessionId) ?? this.closedSessions.find((s) => s.sessionId === record.sessionId)
+      : undefined;
     if (session) {
       session.inFlightCount = Math.max(0, session.inFlightCount - 1);
       if (isError) session.errorCount += 1;
@@ -1183,6 +1304,7 @@ export class McpMonitor {
   recordEvent(params: {
     category: TransactionCategory;
     event: string;
+    contextId?: string | null;
     status?: TransactionStatus;
     sessionId?: string | null;
     requestId?: string | number | null;
@@ -1204,6 +1326,7 @@ export class McpMonitor {
       durationMs: params.durationMs ?? 0,
       category: params.category,
       event: params.event,
+      contextId: params.contextId ?? null,
       status,
       sessionId: params.sessionId ?? null,
       requestId: params.requestId ?? null,
@@ -1299,6 +1422,7 @@ export class McpMonitor {
         hydratedAuditEntries: this.hydratedAuditEntries,
       },
       sessions,
+      contexts: this.getContextSnapshots(),
       // Mais recentes primeiro na listagem inicial.
       transactions: [...this.transactions].reverse(),
       kpis: this.getKpiReport(),
@@ -1307,7 +1431,10 @@ export class McpMonitor {
 
   private broadcast(event: string, payload: unknown): void {
     if (this.sseClients.size === 0) return;
-    const message = `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
+    const enrichedPayload = payload && typeof payload === "object" && !Array.isArray(payload)
+      ? { ...(payload as Record<string, unknown>), contexts: this.getContextSnapshots() }
+      : payload;
+    const message = `event: ${event}\ndata: ${JSON.stringify(enrichedPayload)}\n\n`;
     for (const res of this.sseClients) {
       try {
         res.write(message);
@@ -1323,6 +1450,11 @@ export class McpMonitor {
     router.get(["/logs/api", "/logs/snapshot"], (_req: Request, res: Response) => {
       res.setHeader("Cache-Control", "no-store");
       res.json(this.getSnapshot());
+    });
+
+    router.get("/logs/heartbeat", (_req: Request, res: Response) => {
+      res.setHeader("Cache-Control", "no-store");
+      res.json({ status: "ok" });
     });
 
     router.get("/logs/kpis", (req: Request, res: Response) => {
@@ -1677,8 +1809,8 @@ function renderLogsDashboardHtml(): string {
   tbody tr:last-child td {
     border-bottom: none;
   }
-  tr.tx-row, tr.sess-row { cursor: pointer; transition: background 0.12s ease; }
-  tr.tx-row:hover, tr.sess-row:hover { background: rgba(56, 189, 248, 0.04); }
+  tr.tx-row, tr.sess-row, tr.context-row { cursor: pointer; transition: background 0.12s ease; }
+  tr.tx-row:hover, tr.sess-row:hover, tr.context-row:hover { background: rgba(56, 189, 248, 0.04); }
   tr.tx-detail { background: #0b1120; display: none; }
   tr.tx-detail.open { display: table-row; }
   .badge {
@@ -1696,6 +1828,10 @@ function renderLogsDashboardHtml(): string {
   .badge.running { color: var(--run); background: var(--run-bg); }
   .badge.closed, .badge.neutral { color: var(--muted); background: rgba(156, 163, 175, 0.12); }
   .badge.warn { color: var(--warn); background: var(--warn-bg); }
+  .badge.context-active { color: var(--ok); background: var(--ok-bg); }
+  .badge.context-running { color: var(--run); background: var(--run-bg); }
+  .badge.context-idle { color: var(--warn); background: var(--warn-bg); }
+  .badge.context-closed { color: var(--err); background: var(--err-bg); }
   .mono { font-family: var(--font-mono); font-size: 12px; }
   .muted { color: var(--muted); }
   .truncate {
@@ -2068,6 +2204,10 @@ function renderLogsDashboardHtml(): string {
         <span>Transacoes em Tempo Real</span>
         <span id="tx-count-badge" class="badge neutral">0</span>
       </button>
+      <button id="tab-btn-contexts" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="tab-panel-contexts" data-tab="contexts">
+        <span>Contextos</span>
+        <span id="context-count-badge" class="badge neutral">0</span>
+      </button>
       <button id="tab-btn-sessions" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="tab-panel-sessions" data-tab="sessions">
         <span>Conexoes e Sessoes MCP</span>
         <span id="session-count-badge" class="badge neutral">0</span>
@@ -2121,6 +2261,7 @@ function renderLogsDashboardHtml(): string {
               <th>Horario</th>
               <th>Status</th>
               <th>Evento / Ferramenta</th>
+              <th>Contexto</th>
               <th>Sessao / Cliente</th>
               <th>IP</th>
               <th>Duracao</th>
@@ -2128,14 +2269,60 @@ function renderLogsDashboardHtml(): string {
             </tr>
           </thead>
           <tbody id="tx-tbody">
-            <tr><td colspan="7" class="empty">Aguardando transacoes...</td></tr>
+            <tr><td colspan="8" class="empty">Aguardando transacoes...</td></tr>
           </tbody>
         </table>
       </div>
     </div>
   </section>
 
-  <!-- SECAO 2 (ABA CONEXOES): FILTROS SEPARADOS + GRID DE LISTAGEM -->
+  <!-- SECAO 2 (ABA CONTEXTOS): AGRUPAMENTO POR CHAT/ORIGEM -->
+  <section id="tab-panel-contexts" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-contexts">
+    <div class="filter-card">
+      <div class="filter-controls">
+        <select id="filter-context-status">
+          <option value="">Todos status</option>
+          <option value="executando">Executando</option>
+          <option value="ativo">Ativo</option>
+          <option value="ocioso">Ocioso</option>
+          <option value="encerrado">Encerrado</option>
+          <option value="sem_contexto">Sem contexto</option>
+        </select>
+        <input type="search" id="filter-context-search" placeholder="Filtrar por contexto, cliente ou ferramenta..." style="min-width:260px;flex:1;" />
+      </div>
+    </div>
+
+    <div class="grid-section">
+      <div class="section-header">
+        <div class="section-title">
+          <span>Status por Contexto</span>
+        </div>
+        <span class="muted" style="font-size:12px;">Clique em um contexto para filtrar suas transacoes</span>
+      </div>
+      <div style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th>Status</th>
+              <th>Contexto</th>
+              <th>Cliente</th>
+              <th>Sessoes</th>
+              <th>Em voo</th>
+              <th>Chamadas</th>
+              <th>Erros</th>
+              <th>Ultima ferramenta</th>
+              <th>Ultima atividade</th>
+            </tr>
+          </thead>
+          <tbody id="contexts-tbody">
+            <tr><td colspan="9" class="empty">Nenhum contexto registrado ainda.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECAO 3 (ABA CONEXOES): FILTROS SEPARADOS + GRID DE LISTAGEM -->
   <section id="tab-panel-sessions" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-sessions">
     <div class="filter-card">
       <div class="filter-controls">
@@ -2159,6 +2346,7 @@ function renderLogsDashboardHtml(): string {
             <tr>
               <th>Status</th>
               <th>Session ID</th>
+              <th>Contexto</th>
               <th>Cliente</th>
               <th>Auth</th>
               <th>IP Remoto</th>
@@ -2169,14 +2357,14 @@ function renderLogsDashboardHtml(): string {
             </tr>
           </thead>
           <tbody id="sessions-tbody">
-            <tr><td colspan="9" class="empty">Nenhuma sessao registrada ainda.</td></tr>
+            <tr><td colspan="10" class="empty">Nenhuma sessao registrada ainda.</td></tr>
           </tbody>
         </table>
       </div>
     </div>
   </section>
 
-  <!-- SECAO 3 (ABA ALERTAS): WATCHDOG DE INATIVIDADE + CONFIGURACAO SONORA + HISTORICO -->
+  <!-- SECAO 4 (ABA ALERTAS): WATCHDOG DE INATIVIDADE + CONFIGURACAO SONORA + HISTORICO -->
   <section id="tab-panel-alerts" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-alerts">
     <div class="alerts-layout">
       <div id="wd-status-card" class="alert-card">
@@ -2320,7 +2508,7 @@ function renderLogsDashboardHtml(): string {
     </div>
   </section>
 
-  <!-- SECAO 4 (ABA KPI'S): MATURIDADE DA AMOSTRA + SCORECARDS QUALITATIVOS + COMPARATIVO POR TOOL + DIAGNOSTICO -->
+  <!-- SECAO 5 (ABA KPI'S): MATURIDADE DA AMOSTRA + SCORECARDS QUALITATIVOS + COMPARATIVO POR TOOL + DIAGNOSTICO -->
   <section id="tab-panel-kpis" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-kpis">
     <div class="filter-card">
       <div class="filter-controls">
@@ -2456,6 +2644,7 @@ function renderLogsDashboardHtml(): string {
     activeTab: 'transactions',
     paused: false,
     sessions: new Map(),
+    contexts: new Map(),
     transactions: [],
     txById: new Map(),
     expandedTx: new Set(),
@@ -2526,10 +2715,11 @@ function renderLogsDashboardHtml(): string {
     .replace(/"/g, '&quot;');
 
   function switchTab(tabName) {
-    const valid = tabName === 'sessions' || tabName === 'alerts' || tabName === 'kpis' ? tabName : 'transactions';
+    const valid = tabName === 'contexts' || tabName === 'sessions' || tabName === 'alerts' || tabName === 'kpis' ? tabName : 'transactions';
     state.activeTab = valid;
     const tabs = [
       { key: 'transactions', btn: 'tab-btn-transactions', panel: 'tab-panel-transactions', hash: '#transacoes' },
+      { key: 'contexts', btn: 'tab-btn-contexts', panel: 'tab-panel-contexts', hash: '#contextos' },
       { key: 'sessions', btn: 'tab-btn-sessions', panel: 'tab-panel-sessions', hash: '#conexoes' },
       { key: 'alerts', btn: 'tab-btn-alerts', panel: 'tab-panel-alerts', hash: '#alertas' },
       { key: 'kpis', btn: 'tab-btn-kpis', panel: 'tab-panel-kpis', hash: '#kpis' },
@@ -2552,7 +2742,9 @@ function renderLogsDashboardHtml(): string {
     btn.addEventListener('click', () => switchTab(btn.getAttribute('data-tab')));
   });
 
-  if (location.hash === '#conexoes' || location.hash === '#sessions') {
+  if (location.hash === '#contextos' || location.hash === '#contexts') {
+    switchTab('contexts');
+  } else if (location.hash === '#conexoes' || location.hash === '#sessions') {
     switchTab('sessions');
   } else if (location.hash === '#alertas' || location.hash === '#alerts') {
     switchTab('alerts');
@@ -2998,7 +3190,7 @@ function renderLogsDashboardHtml(): string {
     const list = Array.from(state.sessions.values()).filter((s) => {
       if (activeOnly && s.status !== 'active') return false;
       if (q) {
-        const hay = (s.sessionId + ' ' + (s.clientName || '') + ' ' + (s.clientId || '') + ' ' + (s.remoteIp || '')).toLowerCase();
+        const hay = (s.sessionId + ' ' + (s.contextId || 'sem_contexto') + ' ' + (s.clientName || '') + ' ' + (s.clientId || '') + ' ' + (s.remoteIp || '')).toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -3006,16 +3198,18 @@ function renderLogsDashboardHtml(): string {
     el('session-count-badge').textContent = list.length;
     const tbody = el('sessions-tbody');
     if (list.length === 0) {
-      tbody.innerHTML = '<tr><td colspan="9" class="empty">Nenhuma sessao para exibir.</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="10" class="empty">Nenhuma sessao para exibir.</td></tr>';
       return;
     }
     tbody.innerHTML = list.map((s) => {
       const clientLabel = s.clientName
         ? esc(s.clientName) + (s.clientVersion ? ' v' + esc(s.clientVersion) : '')
         : esc(s.clientId);
-      return '<tr class="sess-row" data-session-id="' + esc(s.sessionId) + '" title="Clique para filtrar transacoes desta sessao">' +
+      const contextLabel = s.contextId || 'sem_contexto';
+      return '<tr class="sess-row" data-session-id="' + esc(s.sessionId) + '" data-context-id="' + esc(contextLabel) + '" title="Clique para filtrar transacoes desta sessao">' +
         '<td><span class="badge ' + esc(s.status) + '">' + esc(s.status) + '</span></td>' +
         '<td class="mono"><span class="link-chip">' + esc(s.sessionId) + '</span></td>' +
+        '<td class="mono"><span class="link-chip context-link" title="Filtrar por contexto">' + esc(contextLabel) + '</span></td>' +
         '<td>' + clientLabel + '</td>' +
         '<td><span class="badge neutral">' + esc(s.authType) + '</span></td>' +
         '<td class="mono">' + esc(s.remoteIp) + '</td>' +
@@ -3030,9 +3224,75 @@ function renderLogsDashboardHtml(): string {
   el('sessions-tbody').addEventListener('click', (ev) => {
     const row = ev.target.closest('tr.sess-row');
     if (!row) return;
+    const contextId = row.getAttribute('data-context-id');
+    if (ev.target.closest('.context-link') && contextId) {
+      el('filter-search').value = contextId;
+      renderTransactions();
+      switchTab('transactions');
+      return;
+    }
     const sessionId = row.getAttribute('data-session-id');
     if (!sessionId) return;
     el('filter-search').value = sessionId;
+    renderTransactions();
+    switchTab('transactions');
+  });
+
+  function contextStatusClass(status) {
+    return status === 'executando' ? 'context-running'
+      : status === 'ativo' ? 'context-active'
+        : status === 'ocioso' ? 'context-idle'
+          : status === 'encerrado' ? 'context-closed'
+            : 'neutral';
+  }
+
+  function currentContextStatus(context) {
+    if (context.contextId === 'sem_contexto') return 'sem_contexto';
+    if ((context.activeSessionCount || 0) === 0) return 'encerrado';
+    if ((context.inFlightCount || 0) > 0) return 'executando';
+    const lastActivityMs = context.lastActivityAt ? Date.parse(context.lastActivityAt) : 0;
+    return lastActivityMs > 0 && Date.now() - lastActivityMs <= 5 * 60 * 1000 ? 'ativo' : 'ocioso';
+  }
+
+  function renderContexts() {
+    const statusFilter = el('filter-context-status').value;
+    const q = el('filter-context-search').value.trim().toLowerCase();
+    const list = Array.from(state.contexts.values()).map((context) => ({ ...context, status: currentContextStatus(context) })).filter((context) => {
+      if (statusFilter && context.status !== statusFilter) return false;
+      if (q) {
+        const hay = [context.contextId, context.clientId, context.lastTool, context.lastOutcome].filter(Boolean).join(' ').toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+    el('context-count-badge').textContent = list.length;
+    const tbody = el('contexts-tbody');
+    if (list.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="9" class="empty">Nenhum contexto corresponde aos filtros.</td></tr>';
+      return;
+    }
+    tbody.innerHTML = list.map((context) => {
+      const sessionLabel = (context.activeSessionCount || 0) + ' ativas / ' + (context.sessionCount || 0) + ' total';
+      return '<tr class="context-row" data-context-id="' + esc(context.contextId) + '" title="Clique para filtrar transacoes deste contexto">' +
+        '<td><span class="badge ' + contextStatusClass(context.status) + '">' + esc(context.status) + '</span></td>' +
+        '<td class="mono"><span class="link-chip">' + esc(context.contextId) + '</span></td>' +
+        '<td>' + esc(context.clientId || '-') + '</td>' +
+        '<td class="mono">' + esc(sessionLabel) + '</td>' +
+        '<td class="mono">' + (context.inFlightCount || 0) + '</td>' +
+        '<td class="mono">' + (context.totalCalls || 0) + '</td>' +
+        '<td class="mono"><span style="color:var(--err)">' + (context.errorCount || 0) + '</span></td>' +
+        '<td class="mono">' + esc(context.lastTool || '-') + '</td>' +
+        '<td class="mono muted">' + fmtTime(context.lastActivityAt) + '</td>' +
+      '</tr>';
+    }).join('');
+  }
+
+  el('contexts-tbody').addEventListener('click', (ev) => {
+    const row = ev.target.closest('tr.context-row');
+    if (!row) return;
+    const contextId = row.getAttribute('data-context-id');
+    if (!contextId) return;
+    el('filter-search').value = contextId;
     renderTransactions();
     switchTab('transactions');
   });
@@ -3057,7 +3317,7 @@ function renderLogsDashboardHtml(): string {
     el('tx-count-badge').textContent = filtered.length;
     const tbody = el('tx-tbody');
     if (filtered.length === 0) {
-      tbody.innerHTML = '<tr><td colspan="7" class="empty">Nenhuma transacao corresponde aos filtros.</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="8" class="empty">Nenhuma transacao corresponde aos filtros.</td></tr>';
       return;
     }
     const now = Date.now();
@@ -3069,6 +3329,7 @@ function renderLogsDashboardHtml(): string {
       const title = tx.tool ? '<strong>' + esc(tx.tool) + '</strong> <span class="muted mono">(' + esc(tx.event) + ')</span>' : '<span class="mono">' + esc(tx.event) + '</span>';
       const sessShort = tx.sessionId ? esc(String(tx.sessionId).slice(0, 8)) + '…' : '-';
       const clientStr = tx.clientId ? esc(tx.clientId) : '';
+      const contextLabel = tx.contextId || 'sem_contexto';
       const summary = summarizeTx(tx);
       const resultBlock = tx.result ? JSON.stringify(tx.result, null, 2) : (tx.error ? tx.error : '(aguardando conclusao)');
       const previewBlock = tx.result && tx.result.preview ? tx.result.preview : null;
@@ -3084,13 +3345,14 @@ function renderLogsDashboardHtml(): string {
         '<td class="mono muted">' + fmtTime(tx.timestamp) + '</td>' +
         '<td><span class="badge ' + esc(tx.status) + '">' + esc(tx.status) + '</span>' + extraStatusBadge + '</td>' +
         '<td>' + title + '</td>' +
+        '<td class="mono" title="' + esc(contextLabel) + '"><span class="truncate" style="max-width:180px;">' + esc(contextLabel) + '</span></td>' +
         '<td class="mono" title="' + esc(tx.sessionId || '') + '">' + sessShort + (clientStr ? ' <span class="muted">(' + clientStr + ')</span>' : '') + '</td>' +
         '<td class="mono">' + esc(tx.remoteIp || '-') + '</td>' +
         '<td>' + dur + '</td>' +
         '<td><span class="truncate mono">' + esc(summary) + '</span></td>' +
       '</tr>' +
       '<tr class="tx-detail ' + (isOpen ? 'open' : '') + '" id="detail-' + esc(tx.id) + '">' +
-        '<td colspan="7">' +
+        '<td colspan="8">' +
           '<div class="detail-box">' +
             '<div><div class="muted" style="font-size:12px;">Argumentos (sanitizados)</div><pre>' + esc(JSON.stringify(tx.args ?? {}, null, 2)) + '</pre></div>' +
             '<div><div class="muted" style="font-size:12px;">Resultado / Erro</div><pre>' + esc(resultBlock) + '</pre>' +
@@ -3119,6 +3381,8 @@ function renderLogsDashboardHtml(): string {
   });
   el('chk-active-only').addEventListener('change', renderSessions);
   el('filter-session-search').addEventListener('input', renderSessions);
+  el('filter-context-status').addEventListener('change', renderContexts);
+  el('filter-context-search').addEventListener('input', renderContexts);
 
   el('btn-pause').addEventListener('click', () => {
     state.paused = !state.paused;
@@ -3128,6 +3392,7 @@ function renderLogsDashboardHtml(): string {
     btn.textContent = state.paused ? 'Retomar stream' : 'Pausar stream';
     dot.classList.toggle('paused', state.paused);
     if (!state.paused) {
+      renderContexts();
       renderSessions();
       renderTransactions();
     }
@@ -3144,6 +3409,7 @@ function renderLogsDashboardHtml(): string {
     const blob = new Blob([JSON.stringify({
       exportedAt: new Date().toISOString(),
       stats: state.stats,
+      contexts: Array.from(state.contexts.values()),
       sessions: Array.from(state.sessions.values()),
       transactions: state.transactions,
       alertHistory: watchdog.history,
@@ -3555,6 +3821,25 @@ function renderLogsDashboardHtml(): string {
   el('kpi-compare-select').addEventListener('change', fetchKpis);
   el('btn-kpi-refresh').addEventListener('click', fetchKpis);
 
+  async function renewMonitorSession() {
+    if (state.sessionExpired) return;
+    try {
+      const response = await fetch('/logs/heartbeat', { credentials: 'same-origin' });
+      if (response.status === 401 && !state.sessionExpired) {
+        state.sessionExpired = true;
+        state.stream?.close();
+        location.replace('/logs/login?expired=1');
+      }
+    } catch {
+      // Uma falha de rede permite que o proximo heartbeat tente novamente.
+    }
+  }
+
+  setInterval(renewMonitorSession, 12 * 60 * 60 * 1000);
+  setInterval(() => {
+    if (!state.paused) renderContexts();
+  }, 1000);
+
   syncAlertConfigUi();
   tickWatchdog();
 
@@ -3579,6 +3864,8 @@ function renderLogsDashboardHtml(): string {
     es.addEventListener('snapshot', (ev) => {
       const snap = JSON.parse(ev.data);
       state.serverStartedAt = snap.server?.startedAt ? Date.parse(snap.server.startedAt) : Date.now();
+          state.contexts.clear();
+          for (const context of snap.contexts || []) state.contexts.set(context.contextId, context);
       state.sessions.clear();
       for (const s of snap.sessions || []) state.sessions.set(s.sessionId, s);
       state.transactions = snap.transactions || [];
@@ -3598,6 +3885,7 @@ function renderLogsDashboardHtml(): string {
       }
       tickWatchdog();
       if (!state.paused) {
+            renderContexts();
         renderSessions();
         renderTransactions();
       }
@@ -3605,6 +3893,10 @@ function renderLogsDashboardHtml(): string {
 
     es.addEventListener('session', (ev) => {
       const data = JSON.parse(ev.data);
+          if (Array.isArray(data.contexts)) {
+            state.contexts.clear();
+            for (const context of data.contexts) state.contexts.set(context.contextId, context);
+          }
       if (data.session) state.sessions.set(data.session.sessionId, data.session);
       if (alertCfg.scope === 'all') {
         watchdog.lastTxTimeMs = Date.now();
@@ -3615,11 +3907,18 @@ function renderLogsDashboardHtml(): string {
       }
       updateKpis(data.stats);
       tickWatchdog();
-      if (!state.paused) renderSessions();
+          if (!state.paused) {
+            renderContexts();
+            renderSessions();
+          }
     });
 
     es.addEventListener('transaction', (ev) => {
       const data = JSON.parse(ev.data);
+          if (Array.isArray(data.contexts)) {
+            state.contexts.clear();
+            for (const context of data.contexts) state.contexts.set(context.contextId, context);
+          }
       const tx = data.transaction;
       if (tx) {
         syncToolFilter(tx.tool);
@@ -3638,6 +3937,7 @@ function renderLogsDashboardHtml(): string {
       updateKpis(data.stats);
       tickWatchdog();
       if (!state.paused) {
+            renderContexts();
         renderTransactions();
         if (tx?.category === 'tool_call' && tx.status !== 'running' && (state.activeTab === 'kpis' || Date.now() - state.lastKpiFetchMs > 5000)) {
           fetchKpis();

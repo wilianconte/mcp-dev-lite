@@ -5,7 +5,7 @@ Este documento é o runbook do `mcp-dev-agent`.
 ## Pré-requisitos
 
 - Linux/WSL/VM com `/bin/bash`;
-- Node.js 20 ou superior;
+- Node.js 20 ou superior no modo normal; Node.js 22.13+ no piloto LUISY (`node:sqlite`);
 - npm;
 - acesso às ferramentas que o agente deverá usar (`git`, `gh`, `npx`, compiladores etc.);
 - HTTPS público quando o cliente MCP estiver fora da VM.
@@ -28,6 +28,9 @@ Este documento é o runbook do `mcp-dev-agent`.
 | `MCP_AUDIT_MAX_BYTES` | Não | `20971520` | Limite em bytes antes de rotacionar `audit.jsonl` para `audit.jsonl.1` (padrão 20 MiB). |
 | `MCP_AUDIT_STDERR` | Não | `true` | Envia eventos estruturados também para stderr/journald. |
 | `MCP_LOG_PROTOCOL_EVENTS` | Não | `false` | Quando `true`, inclui handshakes de protocolo (`mcp.initialize`, `mcp.sse_open`, `mcp.tools_list`) na lista de transações em `/logs`. |
+| `MCP_REQUIRE_CONTEXT_ID` | Não | `false` | No modo normal, exigir ID de contexto no `initialize` somente depois de validar o cliente. |
+| `MCP_RUN_PILOT_SHARED` | Não | `false` | Quando ativo com diretório privado, publica as três ferramentas para OAuth no mesmo `/mcp`. |
+| `MCP_RUN_PILOT_DATA_DIR` | Só no piloto | — | Ativa o modo isolado; ver [PILOTO-LUISY.md](./PILOTO-LUISY.md). |
 | `MCP_DATA_DIR` | Não | `./data` relativo ao projeto | Diretório base privado para estado OAuth, auditoria e outros estados locais. |
 | `MCP_JOB_STORE_DIR` | Não | `/tmp/mcp-dev-agent-jobs` | Diretório privado para snapshots de jobs em segundo plano. |
 | `MCP_COMMAND_ENV_MODE` | Não | `full` | `full` preserva o ambiente do processo. `sanitized` remove variáveis com nomes de token, senha, segredo, chave, credencial, cookie ou autenticação. |
@@ -126,7 +129,7 @@ Exemplo esperado:
 ```json
 {
   "status": "ok",
-  "version": "1.5.4"
+  "version": "1.5.7"
 }
 ```
 
@@ -154,9 +157,12 @@ Por fim, faça um handshake MCP autenticado conforme o exemplo do README.
 
 ## Logs e Painel em Tempo Real (`/logs`)
 
-O servidor disponibiliza uma interface web em `/logs`. Ao abrir a rota no navegador sem sessão, o servidor redireciona para `/logs/login`, onde o operador informa o mesmo valor de `MCP_AUTH_TOKEN`. A validação ocorre no servidor e a sessão é mantida por cookie `HttpOnly` temporário. O token não é armazenado no navegador. Também é possível autenticar chamadas técnicas com `Authorization: Bearer`. O cookie permite que o `EventSource` do painel mantenha o SSE sem expor o Bearer ao JavaScript. O painel possui duas abas principais:
+O servidor disponibiliza uma interface web em `/logs`. Ao abrir a rota no navegador sem sessão, o servidor redireciona para `/logs/login`, onde o operador informa o mesmo valor de `MCP_AUTH_TOKEN`. A validação ocorre no servidor e a sessão é mantida por cookie `HttpOnly` de 24 horas, renovado enquanto o painel estiver aberto. O token não é armazenado no navegador. Também é possível autenticar chamadas técnicas com `Authorization: Bearer`. O cookie permite que o `EventSource` do painel mantenha o SSE sem expor o Bearer ao JavaScript. O painel possui cinco abas principais:
+- **Contextos**: agrupamento por identificador de chat, status (`executando`, `ativo`, `ocioso`, `encerrado` ou `sem_contexto`), última atividade, sessões, chamadas e erros;
 - **Conexões**: sessões MCP ativas, cliente conectado, IP, contadores de chamadas/erros e atividade em andamento;
 - **Transações (Logs em Tempo Real)**: stream SSE (`/logs/stream`) e histórico (`/logs/api`) com filtros de busca, status, ferramenta, sessão e modal de detalhes completos da requisição/resposta.
+- **Alertas**: watchdog configurável de inatividade com alerta sonoro e histórico de incidentes;
+- **KPI's**: massa crítica, scorecards, comparação de versões e diagnóstico agregado em `/logs/kpis`.
 
 O botão **Sair** envia `POST /logs/logout`, invalida a sessão em memória e redireciona para a tela de login.
 

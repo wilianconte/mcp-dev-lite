@@ -182,6 +182,7 @@ export interface ToolAuditEvent {
   tool: string;
   args: Record<string, unknown>;
   version?: string;
+  contextId?: string;
   sessionId?: string;
   requestId?: string | number;
   clientId?: string;
@@ -280,6 +281,7 @@ export async function auditToolCall(event: ToolAuditEvent): Promise<void> {
     version: event.version ?? MCP_SERVER_VERSION,
     event: "mcp.tool_call",
     tool: event.tool,
+    context_id: event.contextId ?? null,
     session_id: event.sessionId ?? null,
     request_id: event.requestId ?? null,
     client_id: event.clientId ?? null,

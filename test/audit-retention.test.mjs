@@ -12,8 +12,8 @@ test('expurgo simula, preserva os registros retidos e e idempotente nas duas ger
     event: 'mcp.tool_call', timestamp, tool: 'read_file', version,
   }) + '\n';
   try {
-    const remove = row('1.5.1') + row(undefined, '2026-11-01T00:00:00Z');
-    const keep = row('1.5.2') + row('1.5.3') + row('1.5.4') + row('9.0.0') + row(undefined) + '{invalid}\n';
+    const remove = row('1.5.3') + row(undefined, '2026-11-01T00:00:00Z');
+    const keep = row('1.5.6') + row('1.5.4') + row('1.5.5') + row('9.0.0') + row(undefined) + '{invalid}\n';
     await writeFile(file, remove + keep);
     await writeFile(file + '.1', remove);
     const expired = expiredAuditVersions(3);

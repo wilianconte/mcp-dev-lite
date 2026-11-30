@@ -10,6 +10,7 @@ Este diretório concentra a documentação técnica e operacional do `mcp-dev-ag
 | [`ARQUITETURA.md`](./ARQUITETURA.md) | Entender componentes, autenticação, sessões, persistência e fluxo das chamadas. |
 | [`FERRAMENTAS.md`](./FERRAMENTAS.md) | Consultar o contrato, matriz de decisão e boas práticas das 18 ferramentas MCP. |
 | [`OPERACAO.md`](./OPERACAO.md) | Subir, validar, diagnosticar e manter o serviço. |
+| [`PILOTO-LUISY.md`](./PILOTO-LUISY.md) | Executar o piloto restrito e medir, acompanhar e expurgar tentativas. |
 | [`SEGURANCA.md`](./SEGURANCA.md) | Entender o modelo de ameaça, controles existentes e riscos aceitos. |
 | [`DESENVOLVIMENTO.md`](./DESENVOLVIMENTO.md) | Alterar o código, adicionar ferramentas e executar validações. |
 | [`DEPLOY-CLOUDFLARE.md`](./DEPLOY-CLOUDFLARE.md) | Publicar com HTTPS usando Cloudflare Tunnel. |
@@ -32,6 +33,6 @@ Quando uma mudança de código alterar comportamento, atualize o documento propr
 
 ## Estado atual resumido
 
-A versão atual é `1.5.4` e expõe 18 ferramentas. O projeto usa Node.js 20+, TypeScript em modo estrito, Express, o SDK oficial do Model Context Protocol e transporte Streamable HTTP.
+A versão do código é `1.5.7`. O modo normal expõe 18 ferramentas; o piloto oferece três ferramentas de escopo restrito no mesmo endpoint OAuth ou em uma instância exclusiva. O projeto usa Node.js 20+, TypeScript em modo estrito, Express, o SDK oficial do Model Context Protocol e transporte Streamable HTTP. O painel agrupa sessões e transações por identificador de contexto do chat.
 
 O servidor aceita autenticação por token estático e OAuth 2.1, mantém sessões MCP em memória e permite execução arbitrária de shell e acesso irrestrito ao filesystem do usuário do processo. Essa autonomia é intencional e deve ser tratada como uma fronteira de segurança crítica.

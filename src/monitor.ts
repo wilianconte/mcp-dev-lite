@@ -17,6 +17,7 @@ import { getInternalCacheStats, type InternalCacheAndControlStats } from "./tool
 
 const DEFAULT_MAX_TRANSACTIONS = 500;
 const MAX_RECENT_CLOSED_SESSIONS = 50;
+const MAX_SESSION_CONTEXT_OVERRIDES = 64;
 const SSE_HEARTBEAT_MS = 15_000;
 const MAX_HYDRATE_KPI_BYTES = 25 * 1024 * 1024;
 const MAX_KPI_ENTRIES = 50_000;
@@ -823,6 +824,39 @@ export interface ContextSnapshot {
   lastOutcome?: string;
 }
 
+type ContextActivity = {
+  lastActivityMs: number;
+  toolEvent?: { atMs: number; order: number; name: string; outcome: string };
+};
+
+type SessionContextTotals = {
+  primaryActivity: ContextActivity;
+  overrideCalls: number;
+  overrideErrors: number;
+  overrideInFlight: number;
+  overrides: Map<string, ContextActivity & Pick<ContextSnapshot, "totalCalls" | "errorCount">>;
+};
+
+function updateContextActivity(target: ContextActivity, activity: ContextActivity): void {
+  target.lastActivityMs = Math.max(target.lastActivityMs, activity.lastActivityMs);
+  // A transport heartbeat affects idleness, not the last observed tool event.
+  const event = activity.toolEvent;
+  const previous = target.toolEvent;
+  if (event && (!previous || event.atMs > previous.atMs ||
+    (event.atMs === previous.atMs && event.order >= previous.order))) target.toolEvent = event;
+}
+
+function transactionActivity(record: TransactionRecord, order: number): ContextActivity {
+  const atMs = record.finishedAtMs ?? record.startedAtMs;
+  return {
+    lastActivityMs: atMs,
+    ...(record.category === "tool_call" && record.tool ? { toolEvent: {
+      atMs, order, name: record.tool,
+      outcome: record.result?.job_outcome ?? record.result?.outcome ?? record.status,
+    } } : {}),
+  };
+}
+
 export interface MonitorStats {
   activeSessions: number;
   sseStreams: number;
@@ -858,6 +892,11 @@ export class McpMonitor {
   private readonly closedSessions: SessionSnapshot[] = [];
   private readonly transactions: TransactionRecord[] = [];
   private readonly inFlightById = new Map<string, TransactionRecord>();
+  private readonly sessionContextTotals = new WeakMap<SessionSnapshot, SessionContextTotals>();
+  private readonly transactionAttribution = new WeakMap<
+    TransactionRecord, { session?: WeakRef<SessionSnapshot>; order: number }
+  >();
+  private contextActivityOrder = 0;
   private readonly kpiEntries: KpiCallEntry[] = [];
   private kpiMutationSeq = 0;
   private readonly kpiWindowCache = new Map<
@@ -1057,6 +1096,13 @@ export class McpMonitor {
       totalCalls: 0,
       errorCount: 0,
     };
+    this.sessionContextTotals.set(snapshot, {
+      primaryActivity: { lastActivityMs: now },
+      overrideCalls: 0,
+      overrideErrors: 0,
+      overrideInFlight: 0,
+      overrides: new Map(),
+    });
     this.activeSessions.set(params.sessionId, snapshot);
     this.broadcast("session", { action: "open", session: snapshot, stats: this.getStats() });
     return snapshot;
@@ -1072,6 +1118,8 @@ export class McpMonitor {
     const now = Date.now();
     session.lastActivityMs = now;
     session.lastActivityAt = new Date(now).toISOString();
+    const totals = this.sessionContextTotals.get(session);
+    if (totals) updateContextActivity(totals.primaryActivity, { lastActivityMs: now });
     if (updates?.sseConnected !== undefined) session.sseConnected = updates.sseConnected;
     if (updates?.remoteIp) session.remoteIp = updates.remoteIp;
     if (updates?.clientId) session.clientId = updates.clientId;
@@ -1102,22 +1150,11 @@ export class McpMonitor {
   }
 
   getContextSnapshots(nowMs = Date.now()): ContextSnapshot[] {
-    type ContextAccumulator = {
-      contextId: string;
-      clientId: string | null;
-      sessionCount: number;
-      activeSessionCount: number;
+    type ContextAccumulator = ContextActivity & Omit<ContextSnapshot, "status" | "lastActivityAt" | "sessionIds"> & {
       sessionIds: Set<string>;
-      inFlightCount: number;
-      totalCalls: number;
-      transactionCallCount: number;
-      sessionErrorCount: number;
-      transactionErrorCount: number;
-      lastActivityMs: number;
-      lastTool?: string;
-      lastOutcome?: string;
     };
     const contexts = new Map<string, ContextAccumulator>();
+    const retainedSessions = new Set<SessionSnapshot>();
     const ensure = (contextId: string): ContextAccumulator => {
       const existing = contexts.get(contextId);
       if (existing) return existing;
@@ -1129,46 +1166,70 @@ export class McpMonitor {
         sessionIds: new Set(),
         inFlightCount: 0,
         totalCalls: 0,
-        transactionCallCount: 0,
-        sessionErrorCount: 0,
-        transactionErrorCount: 0,
+        errorCount: 0,
         lastActivityMs: 0,
       };
       contexts.set(contextId, created);
       return created;
     };
     const addSession = (session: SessionSnapshot): void => {
+      retainedSessions.add(session);
       const context = ensure(session.contextId ?? "sem_contexto");
+      const totals = this.sessionContextTotals.get(session);
       context.clientId ??= session.clientId;
       context.sessionCount += 1;
-      if (session.status === "active") context.activeSessionCount += 1;
       context.sessionIds.add(session.sessionId);
-      context.inFlightCount += session.inFlightCount;
-      context.totalCalls += session.totalCalls;
-      context.sessionErrorCount += session.errorCount;
-      if (session.lastActivityMs >= context.lastActivityMs) context.lastActivityMs = session.lastActivityMs;
+      if (session.status === "active") {
+        context.activeSessionCount += 1;
+        context.inFlightCount += session.inFlightCount - (totals?.overrideInFlight ?? 0);
+      }
+      // Transport counters include overrides even after the per-context limit is reached.
+      context.totalCalls += session.totalCalls - (totals?.overrideCalls ?? 0);
+      context.errorCount += session.errorCount - (totals?.overrideErrors ?? 0);
+      updateContextActivity(context, totals?.primaryActivity ?? { lastActivityMs: session.lastActivityMs });
+      for (const [contextId, aggregate] of totals?.overrides ?? []) {
+        const effective = ensure(contextId);
+        effective.clientId ??= session.clientId;
+        effective.totalCalls += aggregate.totalCalls;
+        effective.errorCount += aggregate.errorCount;
+        updateContextActivity(effective, aggregate);
+      }
     };
     for (const session of this.activeSessions.values()) addSession(session);
     for (const session of this.closedSessions) addSession(session);
-    for (const transaction of this.transactions) {
+    const observe = (transaction: TransactionRecord): void => {
       const context = ensure(transaction.contextId ?? "sem_contexto");
-      if (transaction.category === "tool_call") context.transactionCallCount += 1;
-      context.clientId ??= transaction.clientId ?? null;
-      if (transaction.status === "error") context.transactionErrorCount += 1;
-      const activityMs = transaction.finishedAtMs ?? transaction.startedAtMs;
-      if (activityMs >= context.lastActivityMs) {
-        context.lastActivityMs = activityMs;
-        if (transaction.tool) context.lastTool = transaction.tool;
-        context.lastOutcome = transaction.result?.job_outcome ?? transaction.result?.outcome ?? transaction.status;
+      const attribution = this.transactionAttribution.get(transaction);
+      const session = attribution?.session?.deref();
+      const retainedSession = session && retainedSessions.has(session) ? session : undefined;
+      if (transaction.category === "tool_call") {
+        const countedByTransport = retainedSession && (retainedSession.contextId ?? null) === transaction.contextId;
+        if (!countedByTransport) {
+          // Overrides can still be running after the transport closes or the transaction leaves history.
+          if (this.inFlightById.has(transaction.id)) context.inFlightCount += 1;
+          if (retainedSession && this.sessionContextTotals.get(retainedSession)?.overrides.has(context.contextId)) return;
+          context.totalCalls += 1;
+          if (transaction.status === "error") context.errorCount += 1;
+        }
       }
+      context.clientId ??= transaction.clientId ?? null;
+      updateContextActivity(context, transactionActivity(transaction, attribution?.order ?? 0));
+    };
+    const retained = new Set<string>();
+    for (const transaction of this.transactions) {
+      retained.add(transaction.id);
+      observe(transaction);
+    }
+    for (const transaction of this.inFlightById.values()) {
+      if (!retained.has(transaction.id)) observe(transaction);
     }
     return [...contexts.values()].map((context): ContextSnapshot => {
       const status: ContextStatus = context.contextId === "sem_contexto"
         ? "sem_contexto"
-        : context.activeSessionCount === 0
-          ? "encerrado"
-          : context.inFlightCount > 0
-            ? "executando"
+        : context.inFlightCount > 0
+          ? "executando"
+          : context.activeSessionCount === 0
+            ? "encerrado"
             : nowMs - context.lastActivityMs <= CONTEXT_IDLE_TTL_MS
               ? "ativo"
               : "ocioso";
@@ -1180,12 +1241,11 @@ export class McpMonitor {
         activeSessionCount: context.activeSessionCount,
         sessionIds: [...context.sessionIds],
         inFlightCount: context.inFlightCount,
-        totalCalls: context.sessionCount > 0 ? context.totalCalls : context.transactionCallCount,
-        errorCount: context.sessionCount > 0 ? context.sessionErrorCount : context.transactionErrorCount,
+        totalCalls: context.totalCalls,
+        errorCount: context.errorCount,
         lastActivityAt: context.lastActivityMs > 0 ? new Date(context.lastActivityMs).toISOString() : null,
         lastActivityMs: context.lastActivityMs,
-        ...(context.lastTool ? { lastTool: context.lastTool } : {}),
-        ...(context.lastOutcome ? { lastOutcome: context.lastOutcome } : {}),
+        ...(context.toolEvent ? { lastTool: context.toolEvent.name, lastOutcome: context.toolEvent.outcome } : {}),
       };
     }).sort((a, b) => b.lastActivityMs - a.lastActivityMs);
   }
@@ -1203,13 +1263,7 @@ export class McpMonitor {
     const startedAtMs = params.startedAtMs ?? Date.now();
     const id = randomUUID();
     const session = params.sessionId ? this.activeSessions.get(params.sessionId) : undefined;
-    if (session) {
-      session.inFlightCount += 1;
-      session.totalCalls += 1;
-      session.lastActivityMs = startedAtMs;
-      session.lastActivityAt = new Date(startedAtMs).toISOString();
-    }
-    this.totalToolCallsSeen += 1;
+    const contextId = params.contextId ?? session?.contextId ?? null;
     const record: TransactionRecord = {
       id,
       timestamp: new Date(startedAtMs).toISOString(),
@@ -1218,13 +1272,37 @@ export class McpMonitor {
       event: "mcp.tool_call",
       status: "running",
       tool: params.tool,
-      contextId: params.contextId ?? session?.contextId ?? null,
+      contextId,
       sessionId: params.sessionId ?? null,
       requestId: params.requestId ?? null,
       clientId: params.clientId ?? session?.clientId ?? null,
       remoteIp: params.remoteIp ?? session?.remoteIp ?? null,
       args: sanitizeAuditValue(params.args),
     };
+    const order = ++this.contextActivityOrder;
+    this.transactionAttribution.set(record, { session: session ? new WeakRef(session) : undefined, order });
+    if (session) {
+      session.inFlightCount += 1;
+      session.totalCalls += 1;
+      session.lastActivityMs = startedAtMs;
+      session.lastActivityAt = record.timestamp;
+      const totals = this.sessionContextTotals.get(session);
+      if (totals && contextId !== null && contextId !== session.contextId) {
+        totals.overrideCalls += 1;
+        totals.overrideInFlight += 1;
+        const aggregate = totals.overrides.get(contextId);
+        const activity = transactionActivity(record, order);
+        if (aggregate) {
+          aggregate.totalCalls += 1;
+          updateContextActivity(aggregate, activity);
+        } else if (totals.overrides.size < MAX_SESSION_CONTEXT_OVERRIDES) {
+          totals.overrides.set(contextId, { totalCalls: 1, errorCount: 0, ...activity });
+        }
+      } else if (totals) {
+        updateContextActivity(totals.primaryActivity, transactionActivity(record, order));
+      }
+    }
+    this.totalToolCallsSeen += 1;
     this.inFlightById.set(record.id, record);
     this.pushTransaction(record, true);
     if (session) {
@@ -1286,12 +1364,25 @@ export class McpMonitor {
       }
     }
 
-    const session = record.sessionId
-      ? this.activeSessions.get(record.sessionId) ?? this.closedSessions.find((s) => s.sessionId === record.sessionId)
-      : undefined;
-    if (session) {
+    const attribution = this.transactionAttribution.get(record);
+    const order = ++this.contextActivityOrder;
+    if (attribution) attribution.order = order;
+    const session = attribution?.session?.deref();
+    if (session && (this.activeSessions.get(session.sessionId) === session || this.closedSessions.includes(session))) {
       session.inFlightCount = Math.max(0, session.inFlightCount - 1);
       if (isError) session.errorCount += 1;
+      const totals = this.sessionContextTotals.get(session);
+      if (totals && record.contextId != null && record.contextId !== session.contextId) {
+        totals.overrideInFlight -= 1;
+        if (isError) totals.overrideErrors += 1;
+        const aggregate = totals.overrides.get(record.contextId);
+        if (aggregate) {
+          if (isError) aggregate.errorCount += 1;
+          updateContextActivity(aggregate, transactionActivity(record, order));
+        }
+      } else if (totals) {
+        updateContextActivity(totals.primaryActivity, transactionActivity(record, order));
+      }
       session.lastActivityMs = finishedAtMs;
       session.lastActivityAt = new Date(finishedAtMs).toISOString();
       this.broadcast("session", { action: "update", session, stats: this.getStats() });
@@ -1336,6 +1427,7 @@ export class McpMonitor {
       args: params.args ? sanitizeAuditValue(params.args) : undefined,
       error: params.error ? truncateString(params.error, 500) : undefined,
     };
+    this.transactionAttribution.set(record, { order: ++this.contextActivityOrder });
     this.pushTransaction(record, true);
     return record;
   }
@@ -3248,8 +3340,8 @@ function renderLogsDashboardHtml(): string {
 
   function currentContextStatus(context) {
     if (context.contextId === 'sem_contexto') return 'sem_contexto';
-    if ((context.activeSessionCount || 0) === 0) return 'encerrado';
     if ((context.inFlightCount || 0) > 0) return 'executando';
+    if ((context.activeSessionCount || 0) === 0) return 'encerrado';
     const lastActivityMs = context.lastActivityAt ? Date.parse(context.lastActivityAt) : 0;
     return lastActivityMs > 0 && Date.now() - lastActivityMs <= 5 * 60 * 1000 ? 'ativo' : 'ocioso';
   }

@@ -7,6 +7,25 @@
 - Enquanto houver reserva, **todas as sessões daquele OAuth** têm chamadas a ferramentas gerais recusadas, mesmo que o catálogo ainda mostre seus nomes. O painel `/logs` exige a credencial do operador; OAuth de conector não entra. Antes de reservar, confirme que não há execução geral ou job pendente para o cliente. A reserva não autentica uma janela nem é isolamento de processos contra outros clientes com permissões amplas. Limite a uma conversa supervisionada, sem tarefas mutantes.
 - Verifique `/health`: `version: "1.5.7"`, `mode: "run-pilot-shared"`. Para rollback, preserve o banco e retire o override do modo compartilhado numa janela autorizada. Só libere o chat após reconciliação explícita.
 
+## Consulta direta no OAuth compartilhado
+
+`start_run` registra o início de uma tentativa com reserva válida usando o `run_id` fornecido pelo Xico. A criação de reservas cabe ao controlador local. Para diagnóstico direto, confirme com o usuário o objetivo, o repositório, o alvo, a ref quando aplicável e um `context_id` opaco e sem segredos. Use o mesmo contexto durante a tarefa. Se o usuário já confirmou o escopo e o ID, reutilize ambos.
+
+Por exemplo, para investigar o roteamento no repositório fictício `/repos/exemplo` na ref `main`, depois de confirmar o ID `d7f2c9a1`, faça as leituras necessárias.
+
+```text
+git_overview({ path: "/repos/exemplo", context_id: "d7f2c9a1" })
+search_code({ path: "/repos/exemplo/src", pattern: "route", context_id: "d7f2c9a1" })
+read_file({ path: "/repos/exemplo/src/routes.ts", limit: 40, context_id: "d7f2c9a1" })
+read_files({ files: [{ path: "/repos/exemplo/src/routes.ts", offset: 41, limit: 20 }], context_id: "d7f2c9a1" })
+```
+
+- O catálogo OAuth compartilhado anuncia o argumento opcional `context_id` nessas quatro ferramentas. O ID começa com letra ASCII ou dígito, admite letras ASCII, dígitos e `._~-` e tem até 128 caracteres após a remoção de espaços nas extremidades. `sem_contexto` é reservado. A auditoria e o painel registram o ID no campo de contexto da chamada. O ID só correlaciona telemetria. A autenticação usa a identidade OAuth e o piloto usa o `run_id`.
+- Leituras legadas podem omitir o argumento. Quando o transporte já vincula um ID no `initialize`, as chamadas herdam esse ID e podem repeti-lo explicitamente. Um argumento inválido retorna `CONTEXT_INVALID` e pede correção do argumento. Um ID diferente do vinculado retorna `CONTEXT_MISMATCH` e orienta a herdar o contexto da sessão correta ou abrir outra sessão para o contexto desejado. Ambas as recusas retornam `isError`, código e ação em `structuredContent`, sem ecoar os IDs. O argumento vale para a chamada e uma sessão sem contexto no `initialize` continua sem vínculo.
+- O painel acumula em memória os totais de chamadas e erros dos primeiros 64 IDs de contexto avulso distintos por sessão, inclusive enquanto ela estiver no histórico de sessões encerradas. Leituras com IDs excedentes continuam normalmente. Esses IDs seguem na auditoria e aparecem no painel enquanto houver chamadas em execução ou no histórico recente. Quando essas chamadas saem do histórico, sua contribuição aos totais do painel expira. O limite vale pelo ciclo da sessão.
+- A guarda de reserva tem precedência sobre a validação do valor de contexto na ferramenta. Se a tarefa for um piloto coordenado, pare e peça uma reserva válida ao Xico. Enquanto o cliente OAuth tiver uma reserva ativa, use apenas as ferramentas do piloto. Em `RUN_NOT_AVAILABLE`, o primeiro bloco de texto mantém o código literal e o segundo traz a orientação. No OAuth compartilhado, `structuredContent` inclui `code: "RUN_NOT_AVAILABLE"` e `action: "CONFIRM_CONTEXT_OR_REQUEST_RESERVATION"`. A resposta é idêntica para IDs desconhecidos, de outro cliente ou de tentativas liberadas. Evite inventar ou reenviar um `run_id` após a recusa. Na instância dedicada, a orientação pede uma reserva válida ao Xico.
+- Quando o transporte exige contexto, configure o cliente MCP para enviá-lo no `initialize` pelo cabeçalho `X-MCP-Context-Id` ou por `params._meta["com.criaelo/mcp-context-id"]`. Essa configuração depende do transporte do cliente. As respostas HTTP 400 com JSON-RPC `-32602` incluem `error.data` com orientação e ação para `CONTEXT_REQUIRED`, `CONTEXT_INVALID` e `CONTEXT_MISMATCH`. Para trocar de contexto vinculado, abra uma nova sessão com o ID desejado no `initialize`. `MCP_REQUIRE_CONTEXT_ID` continua sendo opt-in.
+
 ## Isolamento e implantação em instância separada (alternativa)
 
 - O modo normal não registra as ferramentas do piloto. Habilite o piloto em **outra instância**, com Node.js 22.13+ (testado em 22.23.1), porta de loopback, URL HTTPS, cliente OAuth e diretório de dados exclusivos. Não reaproveite OAuth, senha, diretório `data` nem o hostname do serviço geral. Use uma conta de serviço sem sudo com os privilégios mínimos; a instância HTTP não precisa de acesso direto ao repositório do plano. A captura é feita pelo controlador local autorizado.

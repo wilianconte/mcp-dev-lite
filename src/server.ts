@@ -9,6 +9,7 @@ import {
   getOAuthProtectedResourceMetadataUrl,
 } from "@modelcontextprotocol/sdk/server/auth/router.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
+import { z } from "zod";
 import { tools } from "./tools.js";
 import { DevAgentOAuthProvider } from "./oauth.js";
 import { MCP_SERVER_VERSION, auditLogPath, auditToolCall } from "./audit.js";
@@ -86,17 +87,46 @@ const toolDescriptors = tools.map((tool) => ({
   },
 }));
 
+const diagnosticToolGuidance = new Map([
+  ["git_overview", "verificar branch e commit do alvo antes de avaliar a implementação"],
+  ["search_code", "localizar evidências de implementação e testes no repositório"],
+  ["read_file", "conferir um arquivo conhecido ou um trecho com números de linha"],
+  ["read_files", "conferir vários arquivos ou várias faixas relacionadas em uma chamada"],
+]);
+const contextIdArgument = z.string().optional().describe(
+  "ID opaco e sem segredos, fornecido ou confirmado pelo usuário. Use o mesmo context_id durante a tarefa. Serve para correlacionar telemetria.",
+);
+const reservationGuidance = "Pare e peça ao Xico uma reserva válida para o piloto.";
+const directDiagnosticGuidance =
+  "Para consulta direta, confirme com o usuário o objetivo, o repositório, o alvo e a ref quando aplicável. " +
+  "Use um context_id fornecido ou confirmado pelo usuário, opaco e sem segredos. Se o escopo e o context_id já estiverem confirmados, reutilize-os sem perguntar. " +
+  "Sem reserva ativa para o cliente OAuth, use git_overview, search_code, read_file e read_files conforme a tarefa e passe o mesmo context_id em cada chamada.";
+const toolContextRecovery = {
+  CONTEXT_INVALID: {
+    action: "CORRECT_TOOL_CONTEXT",
+    guidance: "Confirme com o usuário um context_id válido e corrija o argumento da ferramenta. Use um ID opaco, sem segredos, de 1 a 128 caracteres: comece com letra ASCII ou dígito e use apenas letras ASCII, dígitos ou ._~-. Não use sem_contexto.",
+  },
+  CONTEXT_MISMATCH: {
+    action: "INHERIT_OR_REOPEN_CONTEXT",
+    guidance: "Se esta sessão for a correta para a tarefa, omita o argumento context_id para herdar o contexto já vinculado. Para trabalhar em outro contexto, confirme-o com o usuário e abra uma nova sessão MCP; não reatribua a sessão existente.",
+  },
+};
+
 /** Cria uma instancia do servidor MCP com todas as ferramentas registradas. */
 function buildServer(context: AuditRequestContext = {}): McpServer {
   const hasRunTools = Boolean(pilot && (pilotOnly || context.authType === "oauth"));
-  const bridgeInstructions = "Use start_run para a reserva. No catálogo, consulte list_plan_modules e finalize com finish_run. No executor, use record_progress e finalize com finish_run com report_kind executor.";
+  const directDiagnostics = sharedPilot && hasRunTools;
+  const startInstructions = "start_run não cria reserva nem inicia consulta direta. Use somente o run_id fornecido pelo Xico para uma reserva válida. ";
+  const runInstructions = startInstructions + (executorBridge
+    ? "No catálogo, use start_run, consulte list_plan_modules e finalize com finish_run. No executor, use start_run, record_progress e finalize com finish_run com report_kind executor."
+    : "Use start_run, depois list_plan_modules e por último finish_run.");
   const server = new McpServer(
     { name: "mcp-dev-agent", version: MCP_SERVER_VERSION },
     {
-      instructions: pilotOnly ? (executorBridge ? bridgeInstructions + " Não execute comandos nem altere arquivos."
-        : "Piloto de leitura com ID de execução. Use start_run, depois list_plan_modules e por último finish_run. Não execute comandos nem altere arquivos.") :
-        (hasRunTools ? (executorBridge ? bridgeInstructions : "Quando receber um run_id de piloto, use apenas start_run, list_plan_modules e finish_run.") +
-          " O servidor restringe as ferramentas gerais enquanto houver reserva para o cliente OAuth.\n" : "") +
+      instructions: pilotOnly ? runInstructions + " Não execute comandos nem altere arquivos." :
+        (directDiagnostics ? runInstructions +
+          " O servidor restringe as ferramentas gerais enquanto houver reserva para o cliente OAuth. " +
+          directDiagnosticGuidance + " O argumento context_id correlaciona telemetria e não autentica uma janela nem substitui o run_id.\n" : "") +
         `Servidor de desenvolvimento na VM (${tools.length} ferramentas gerais). Use as ferramentas conforme a tarefa:\n` +
         "1. LOCALIZACAO E EXISTENCIA DE CAMINHOS: Para checar se 1 ou mais arquivos/diretorios existem (sem erro ENOENT), use stat_path (ou read_file com allow_missing=true). Use find_files para localizar arquivos ou worktrees por nome, substring ou glob, aceitando alternancia com '|' (ex.: pattern='sidebar', pattern='*inbox*|*media*|*.spec.ts', max_depth=1..10; tambem lista diretorios de topo correspondentes e busca automaticamente em .sdd/.superpowers) e list_directory (com pattern opcional para filtrar por nome/glob e max_depth de 1 a 4) para explorar a estrutura de pastas. Nunca use find/ls/test via run_command.\n" +
         "2. BUSCA EM CODIGO: Use SEMPRE search_code (ripgrep nativo) para buscar texto/regex dentro de arquivos. Passe o path mais especifico possivel (ex.: '/root/repos/app/src') e use fixed_strings=true ao buscar trechos literais com (), {}, [] ou $.\n" +
@@ -124,6 +154,19 @@ function buildServer(context: AuditRequestContext = {}): McpServer {
         const error = e instanceof pilotModule.RunPilotError ? e.message : "RUN_PILOT_INTERNAL_ERROR";
         monitor.finishToolCall(txId, { error });
         await auditToolCall({ ...meta, error });
+        if (error === "RUN_NOT_AVAILABLE") {
+          const content = [
+            { type: "text" as const, text: error },
+            { type: "text" as const, text: directDiagnostics
+              ? "Não invente nem reenvie o run_id. Se a tarefa for um piloto coordenado, pare e peça ao Xico uma reserva válida. " + directDiagnosticGuidance
+              : reservationGuidance },
+          ];
+          return {
+            content,
+            isError: true,
+            ...(directDiagnostics ? { structuredContent: { code: error, action: "CONFIRM_CONTEXT_OR_REQUEST_RESERVATION" } } : {}),
+          };
+        }
         return { content: [{ type: "text" as const, text: error }], isError: true };
       }
     }, { executorBridge });
@@ -131,49 +174,59 @@ function buildServer(context: AuditRequestContext = {}): McpServer {
   }
 
   for (const { tool, config } of toolDescriptors) {
+    const guidance = directDiagnostics ? diagnosticToolGuidance.get(tool.name) : undefined;
     server.registerTool(
       tool.name,
-      config,
+      guidance ? {
+        ...config,
+        description: `${config.description} Para consulta direta, use esta ferramenta para ${guidance}. Passe o mesmo context_id fornecido ou confirmado pelo usuário nas leituras da tarefa.`,
+        inputSchema: { ...config.inputSchema, context_id: contextIdArgument },
+      } : config,
       async (args: Record<string, unknown>, extra) => {
         const startedAtMs = Date.now();
         const resolvedClientId = context.clientId ?? extra.authInfo?.clientId;
-        const blocked = isReservedWriter(resolvedClientId, context.authType);
-        const auditArgs = blocked ? {} : args;
-        const txId = monitor.startToolCall({
-          tool: tool.name,
-          args: auditArgs,
-          contextId: context.contextId,
-          sessionId: extra.sessionId,
-          requestId: extra.requestId,
-          clientId: resolvedClientId,
-          remoteIp: context.remoteIp,
-          startedAtMs,
-        });
+        let error = isReservedWriter(resolvedClientId, context.authType) ? "RUN_ACTIVE_ONLY_PILOT_TOOLS_ALLOWED" : undefined;
+        const { context_id: rawContextId, ...handlerArgs } = args;
+        let contextId = context.contextId;
+        if (!error && guidance && rawContextId !== undefined) {
+          const requestedContextId = normalizeContextId(rawContextId);
+          if (!requestedContextId) error = "CONTEXT_INVALID";
+          else if (contextId && requestedContextId !== contextId) error = "CONTEXT_MISMATCH";
+          else contextId = requestedContextId;
+        }
         const auditBase = {
           tool: tool.name,
-          args: auditArgs,
+          args: error ? {} : handlerArgs,
           sessionId: extra.sessionId,
           requestId: extra.requestId,
           clientId: resolvedClientId,
-          contextId: context.contextId,
+          contextId,
           remoteIp: context.remoteIp,
           startedAtMs,
         };
+        const txId = monitor.startToolCall(auditBase);
         const trackedClient = sharedPilot && context.authType === "oauth" ? resolvedClientId : undefined;
         let admitted = false;
         try {
-          if (blocked) {
-            const error = "RUN_ACTIVE_ONLY_PILOT_TOOLS_ALLOWED";
+          if (error) {
             monitor.finishToolCall(txId, { error });
             // Negar sem guardar argumentos fornecidos pelo cliente.
             await auditToolCall({ ...auditBase, error });
+            if (error === "CONTEXT_INVALID" || error === "CONTEXT_MISMATCH") {
+              const { action, guidance } = toolContextRecovery[error];
+              return {
+                content: [{ type: "text" as const, text: error }, { type: "text" as const, text: guidance }],
+                isError: true,
+                structuredContent: { code: error, action },
+              };
+            }
             return { content: [{ type: "text" as const, text: error }], isError: true };
           }
           if (trackedClient) {
             generalInFlight.set(trackedClient, (generalInFlight.get(trackedClient) ?? 0) + 1);
             admitted = true;
           }
-          const result = await tool.handler(args);
+          const result = await tool.handler(handlerArgs);
           monitor.finishToolCall(txId, { result });
           await auditToolCall({ ...auditBase, result });
           return result;
@@ -476,9 +529,33 @@ const transportContexts = new Map<string, { contextId?: string; principal: AuthC
 const CONTEXT_META_KEY = "com.criaelo/mcp-context-id";
 const CONTEXT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$/;
 
+const contextErrors = {
+  CONTEXT_REQUIRED: {
+    message: "Identificador de contexto obrigatorio.",
+    action: "CONFIGURE_INITIALIZE_CONTEXT",
+    guidance: "Configure o transporte do cliente MCP para enviar um context_id opaco e sem segredos no initialize via X-MCP-Context-Id ou params._meta[\"com.criaelo/mcp-context-id\"].",
+  },
+  CONTEXT_INVALID: {
+    message: "Identificador de contexto invalido.",
+    action: "CORRECT_TRANSPORT_CONTEXT",
+    guidance: "Corrija o context_id nos metadados do transporte MCP. Use de 1 a 128 caracteres ASCII: comece com letra ou dígito e use apenas letras, dígitos ou ._~-. O valor sem_contexto é reservado. Se usar cabeçalho e _meta, informe o mesmo valor em ambos.",
+  },
+  CONTEXT_MISMATCH: {
+    message: "O identificador de contexto nao corresponde a sessao MCP.",
+    action: "REOPEN_SESSION_WITH_CONTEXT",
+    guidance: "Para outro contexto, reabra a sessão MCP com o contexto desejado nos metadados do initialize. Não tente reatribuir o contexto da sessão existente.",
+  },
+};
+
 interface ContextInput {
   value?: string;
-  error?: string;
+  error?: "CONTEXT_INVALID";
+}
+
+function normalizeContextId(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const value = raw.trim();
+  return value !== "sem_contexto" && CONTEXT_ID_PATTERN.test(value) ? value : undefined;
 }
 
 function readContextInput(req: Request, body?: Record<string, unknown>): ContextInput {
@@ -492,20 +569,18 @@ function readContextInput(req: Request, body?: Record<string, unknown>): Context
   const rawHeader = Array.isArray(headerValue) ? headerValue[0] : headerValue;
   const supplied = [metaValue, rawHeader].filter((value) => value !== undefined);
   if (supplied.length === 0) return {};
-  if (supplied.some((value) => typeof value !== "string")) {
-    return { error: "Identificador de contexto invalido." };
+  const [value, ...others] = supplied.map(normalizeContextId);
+  if (!value || others.some((other) => other !== value)) {
+    return { error: "CONTEXT_INVALID" };
   }
-  const values = supplied.map((value) => (value as string).trim());
-  if (new Set(values).size !== 1 || values[0] === "sem_contexto" || !CONTEXT_ID_PATTERN.test(values[0])) {
-    return { error: "Identificador de contexto invalido." };
-  }
-  return { value: values[0] };
+  return { value };
 }
 
-function sendContextError(res: Response, id: unknown, message: string): void {
+function sendContextError(res: Response, id: unknown, code: keyof typeof contextErrors): void {
+  const { message, action, guidance } = contextErrors[code];
   res.status(400).json({
     jsonrpc: "2.0",
-    error: { code: -32602, message },
+    error: { code: -32602, message, data: { code, action, guidance } },
     id: typeof id === "string" || typeof id === "number" ? id : null,
   });
 }
@@ -570,7 +645,7 @@ app.post(
 
     if (!transport && isInitializeRequest(req.body)) {
       if (contextInput.error || (!pilotOnly && REQUIRE_CONTEXT_ID && !contextInput.value)) {
-        sendContextError(res, (req.body as { id?: unknown })?.id, contextInput.error ?? "Identificador de contexto obrigatorio.");
+        sendContextError(res, (req.body as { id?: unknown })?.id, contextInput.error ?? "CONTEXT_REQUIRED");
         return;
       }
       const contextId = contextInput.value;
@@ -644,7 +719,7 @@ app.post(
       }
       const boundContextId = sessionId ? transportContexts.get(sessionId)?.contextId : undefined;
       if (contextInput.value && contextInput.value !== boundContextId) {
-        sendContextError(res, req.body?.id, "O identificador de contexto nao corresponde a sessao MCP.");
+        sendContextError(res, req.body?.id, "CONTEXT_MISMATCH");
         return;
       }
       monitor.touchSession(sessionId, { remoteIp: req.ip, clientId: auth.clientId });

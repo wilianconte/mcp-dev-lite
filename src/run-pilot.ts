@@ -464,7 +464,10 @@ export function registerRunTools(server: McpServer, store: RunStore, writer: str
   tool: string, runId: string, extra: { sessionId?: string; requestId: string | number }, handle: () => unknown,
 ) => Promise<CallToolResult>, { executorBridge = false }: { executorBridge?: boolean } = {}): void {
   const principal = () => writer ?? reject("RUN_NOT_AVAILABLE");
-  server.registerTool("start_run", { description: "Registra o início da tentativa autorizada.", inputSchema: { run_id: runIdSchema } },
+  server.registerTool("start_run", {
+    description: "Registra o início da tentativa autorizada. Não cria reserva nem inicia consulta direta. Use somente o run_id fornecido pelo Xico para uma reserva válida.",
+    inputSchema: { run_id: runIdSchema },
+  },
     (args, extra) => call("start_run", args.run_id, extra, () => store.start(args.run_id, principal())));
   server.registerTool("list_plan_modules", { description: "Lista os módulos EXECUTING no snapshot da tentativa e emite seu recibo.",
     inputSchema: { run_id: runIdSchema } },

@@ -33,6 +33,7 @@ Para minimizar latência, evitar timeouts de proxy (Cloudflare/HTTP ~100s) e red
 
 | Necessidade do Agente | Ferramenta Recomendada | Anti-padrão (Evitar) |
 |---|---|---|
+| Verificar a implementação de um módulo no ChatGPT, sem piloto | Confirme objetivo, repositório, alvo, ref quando aplicável e `context_id`. Use `git_overview` para branch/commit, `search_code` para localizar evidências, `read_file` para um arquivo ou `read_files` para vários arquivos/faixas. | Usar `start_run` sem reserva, inventar `run_id` ou mudar o contexto entre chamadas da mesma tarefa |
 | Descobrir onde estão arquivos por nome, extensão ou caminho | `find_files` (ex.: `pattern='sidebar'`, `pattern='*.spec.ts'`) ou `list_directory(max_depth=3)` | `run_command` com `find`, `ls -R` ou `search_code` procurando nome de arquivo |
 | Procurar onde uma função, componente, rota ou string é usada | `search_code` (com `path` do projeto e `fixed_strings=true` quando literal) | `run_command` com `grep -rn` ou `rg` via bash |
 | Ler 2 ou mais arquivos relacionados (ex.: `package.json` + `tsconfig.json` + rotas) | `read_files` (até 20 arquivos em paralelo) | Múltiplas chamadas sequenciais a `read_file` ou `cat`/`head`/`sed` via `run_command` |
@@ -41,6 +42,10 @@ Para minimizar latência, evitar timeouts de proxy (Cloudflare/HTTP ~100s) e red
 | Inspecionar screenshot ou evidência visual | `read_image` | Converter imagem para `base64` via `run_command` |
 
 ---
+
+### Contexto de consulta direta no OAuth compartilhado
+
+As descrições de `git_overview`, `search_code`, `read_file` e `read_files` no `tools/list` orientam quando usar cada ferramenta e como passar o mesmo `context_id` fornecido ou confirmado pelo usuário. O argumento é opcional para manter a compatibilidade e não está disponível no catálogo por token estático. As chamadas correlacionadas aparecem no histórico do painel e da auditoria; o ID não autentica o chat, não muda permissões e não cria uma tentativa supervisionada. Para erros de contexto e reserva, consulte o [fluxo de recuperação do LUISY](./PILOTO-LUISY.md#consulta-direta-no-oauth-compartilhado).
 
 ## Convenções de path
 

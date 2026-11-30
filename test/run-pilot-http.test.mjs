@@ -96,11 +96,14 @@ test('instância isolada do piloto aceita OAuth sem header custom, mas não ferr
   const initB = await post(base, other.token, 'initialize', init);
   assert.equal(initA.status, 200); assert.equal(initB.status, 200);
   assert.equal(initA.body.result.serverInfo.version, health.version);
+  assert.match(initA.body.result.instructions, /start_run não cria reserva nem inicia consulta direta.*run_id fornecido pelo Xico/);
+  assert.doesNotMatch(initA.body.result.instructions, /git_overview|search_code|read_files?/);
   assert.ok(initA.session && initB.session);
   await post(base, writer.token, 'notifications/initialized', {}, initA.session);
   await post(base, other.token, 'notifications/initialized', {}, initB.session);
   const listed = await post(base, writer.token, 'tools/list', {}, initA.session);
   assert.deepEqual(listed.body.result.tools.map((v) => v.name).sort(), ['finish_run', 'list_plan_modules', 'start_run']);
+  assert.match(listed.body.result.tools.find((v) => v.name === 'start_run').description, /Não cria reserva nem inicia consulta direta.*run_id fornecido pelo Xico/);
   const finishInput = listed.body.result.tools.find((v) => v.name === 'finish_run').inputSchema;
   assert.doesNotMatch(JSON.stringify(finishInput), /report_kind|summary/);
   const store = openRunStore(path.join(dir, 'runs.sqlite'));
@@ -118,7 +121,11 @@ test('instância isolada do piloto aceita OAuth sem header custom, mas não ferr
     assert.equal(crossSession.status, 403);
   }
   assert.equal((await call('start_run', { run_id: id }, other, initB.session)).body.result.isError, true);
-  assert.equal((await call('start_run', { run_id: randomUUID() })).body.result.isError, true);
+  const unavailable = (await call('start_run', { run_id: randomUUID() })).body.result;
+  assert.equal(unavailable.isError, true);
+  assert.equal(unavailable.content[0].text, 'RUN_NOT_AVAILABLE');
+  assert.match(unavailable.content[1].text, /Xico.*reserva válida/);
+  assert.doesNotMatch(unavailable.content[1].text, /git_overview|search_code|read_files?|context_id/);
   const start = await call('start_run', { run_id: id }); assert.equal(start.body.result.isError, undefined);
   const listings = await Promise.all([call('list_plan_modules', { run_id: id }), call('list_plan_modules', { run_id: id })]);
   const [data, repeated] = listings.map((r) => JSON.parse(r.body.result.content[0].text));
@@ -212,6 +219,132 @@ async function sharedFixture(t, executorBridge = false) {
 const names = async (rpc) => new Set((await rpc('tools/list', {})).body.result.tools.map((v) => v.name));
 const tool = (rpc, name, args) => rpc('tools/call', { name, arguments: args });
 const catalogTools = ['start_run', 'list_plan_modules', 'finish_run'];
+
+test('consulta direta com OAuth recebe orientação de recuperação e correlaciona leituras sem reservar um piloto', { timeout: 20_000 }, async (t) => {
+  const { base, dir, auditPath, context, env } = await sharedFixture(t, true);
+  const writer = await oauth(base, 'direct');
+  const rpc = await context(writer.token);
+  const missingRunId = randomUUID();
+  const runError = (await tool(rpc, 'start_run', { run_id: missingRunId })).body.result;
+  assert.equal(runError.isError, true);
+  assert.deepEqual(runError.structuredContent, { code: 'RUN_NOT_AVAILABLE', action: 'CONFIRM_CONTEXT_OR_REQUEST_RESERVATION' });
+  assert.equal(runError.content[0].text, 'RUN_NOT_AVAILABLE');
+  assert.match(runError.content[1].text, /usuário.*context_id/i);
+  assert.match(runError.content[1].text, /git_overview/);
+  assert.match(runError.content[1].text, /Xico/);
+  assert.match(runError.content[1].text, /Não invente nem reenvie o run_id/);
+  assert.match(runError.content[1].text, /objetivo, o repositório, o alvo e a ref/);
+  assert.match(runError.content[1].text, /já estiverem confirmados, reutilize-os sem perguntar/);
+  assert.doesNotMatch(JSON.stringify(runError), new RegExp(missingRunId));
+
+  const listed = (await rpc('tools/list', {})).body.result.tools;
+  assert.match(listed.find((entry) => entry.name === 'start_run').description, /Não cria reserva nem inicia consulta direta.*run_id fornecido pelo Xico/);
+  const scoped = listed.filter((entry) => Object.hasOwn(entry.inputSchema.properties ?? {}, 'context_id'));
+  const diagnosticNames = ['git_overview', 'read_file', 'read_files', 'search_code'];
+  assert.deepEqual(scoped.map((entry) => entry.name).sort(), diagnosticNames);
+  const choice = { git_overview: /branch e commit/, read_file: /um arquivo/, read_files: /vários arquivos/, search_code: /localizar evidências/ };
+  for (const { name, description } of scoped) {
+    assert.match(description, choice[name]);
+    assert.match(description, /consulta direta.*context_id.*usuário/);
+  }
+  for (const { inputSchema } of scoped) {
+    assert.equal(inputSchema.properties.context_id.type, 'string');
+    assert.match(inputSchema.properties.context_id.description, /fornecido ou confirmado pelo usuário/);
+    assert.ok(!inputSchema.required?.includes('context_id'));
+  }
+  const staticCall = await context(token);
+  const staticList = (await staticCall('tools/list', {})).body.result.tools;
+  assert.equal(staticList.length, 18);
+  assert.ok(staticList.every((entry) => !Object.hasOwn(entry.inputSchema.properties ?? {}, 'context_id')));
+
+  const contextId = 'diagnostico-modulo-api';
+  const file = 'package.json';
+  const direct = (await tool(rpc, 'read_file', { path: file, limit: 1, context_id: contextId })).body.result;
+  assert.equal(direct.isError, undefined, direct.content[0].text);
+  for (const [name, args] of [
+    ['git_overview', { path: '.', limit: 1 }],
+    ['search_code', { path: file, pattern: 'mcp-dev-agent', fixed_strings: true }],
+    ['read_files', { files: [{ path: file, limit: 1 }] }],
+  ]) {
+    const result = (await tool(rpc, name, { ...args, context_id: ` ${contextId} ` })).body.result;
+    assert.equal(result.isError, undefined, result.content[0].text);
+  }
+  const unscoped = (await tool(rpc, 'list_directory', { path: dir, context_id: contextId })).body.result;
+  assert.equal(unscoped.isError, undefined, unscoped.content[0].text);
+  const legacy = (await tool(rpc, 'read_file', { path: file, limit: 1 })).body.result;
+  assert.equal(legacy.isError, undefined, legacy.content[0].text);
+  const invalid = (await tool(rpc, 'read_file', { path: file, context_id: 'sem_contexto' })).body.result;
+  assert.equal(invalid.isError, true);
+  assert.deepEqual(invalid.structuredContent, { code: 'CONTEXT_INVALID', action: 'CORRECT_TOOL_CONTEXT' });
+  assert.equal(invalid.content[0].text, 'CONTEXT_INVALID');
+  assert.match(invalid.content[1].text, /confirme com o usuário.*context_id.*1 a 128/i);
+
+  const boundId = 'contexto-fixado';
+  const bound = await post(base, writer.token, 'initialize', { ...init, _meta: { 'com.criaelo/mcp-context-id': boundId } });
+  assert.ok(bound.session);
+  const instructions = bound.body.result.instructions;
+  assert.match(instructions, /start_run não cria reserva nem inicia consulta direta.*run_id fornecido pelo Xico/);
+  for (const name of diagnosticNames) assert.ok(instructions.includes(name));
+  assert.match(instructions, /context_id fornecido ou confirmado pelo usuário/);
+  assert.match(instructions, /passe o mesmo context_id em cada chamada/);
+  await post(base, writer.token, 'notifications/initialized', {}, bound.session);
+  const boundCall = (method, params) => post(base, writer.token, method, params, bound.session);
+  const conflict = (await tool(boundCall, 'read_file', { path: file, context_id: contextId })).body.result;
+  assert.equal(conflict.isError, true);
+  assert.deepEqual(conflict.structuredContent, { code: 'CONTEXT_MISMATCH', action: 'INHERIT_OR_REOPEN_CONTEXT' });
+  assert.equal(conflict.content[0].text, 'CONTEXT_MISMATCH');
+  assert.match(conflict.content[1].text, /omita.*context_id.*herdar.*nova sessão/i);
+  assert.doesNotMatch(JSON.stringify(conflict), /contexto-fixado|diagnostico-modulo-api/);
+  assert.equal((await tool(boundCall, 'read_file', { path: file, limit: 1 })).body.result.isError, undefined);
+  assert.equal((await tool(boundCall, 'read_file', { path: file, limit: 1, context_id: boundId })).body.result.isError, undefined);
+
+  const other = await oauth(base, 'reserved');
+  const reservedCall = await context(other.token);
+  const runId = randomUUID();
+  const store = openRunStore(path.join(dir, 'pilot', 'runs.sqlite'), Date.now, { executorBridge: true });
+  t.after(() => store.close());
+  store.reserve({
+    runId, taskId: 'listar', bindingId: 'cccc-epoch-1', writer: other.clientId, deadlineMs: Date.now() + 60_000,
+    chatUrl: 'https://chatgpt.com/g/g-p-0123456789abcdef0123456789abcdef-fixture/c/01234567-abcd-4123-a123-0123456789ab',
+  }, () => ({ sha256: 'a'.repeat(64), modules: ['fixture-only'] }));
+  assert.deepEqual((await tool(rpc, 'start_run', { run_id: runId })).body.result, runError);
+  for (const context_id of [contextId, 'sem_contexto']) {
+    const blocked = (await tool(reservedCall, 'search_code', { path: file, pattern: 'mcp-dev-agent', context_id })).body.result;
+    assert.deepEqual(blocked, { content: [{ type: 'text', text: 'RUN_ACTIVE_ONLY_PILOT_TOOLS_ALLOWED' }], isError: true });
+  }
+  store.release(runId, 'operator_reconciled');
+  assert.deepEqual((await tool(reservedCall, 'start_run', { run_id: runId })).body.result, runError);
+
+  const audit = await readFile(auditPath, 'utf8');
+  const lines = audit.trim().split('\n').map(line => JSON.parse(line));
+  const reads = lines.filter(row => row.tool === 'read_file');
+  assert.deepEqual(reads.filter(row => !row.error).map(row => row.context_id ?? null), [contextId, null, boundId, boundId]);
+  assert.deepEqual(reads.filter(row => row.error).map(row => [row.error, row.args]), [['CONTEXT_INVALID', {}], ['CONTEXT_MISMATCH', {}]]);
+  assert.equal(lines.find(row => row.tool === 'start_run')?.error, 'RUN_NOT_AVAILABLE');
+  assert.deepEqual(lines.filter(row => row.tool === 'start_run').map(row => row.error), Array(3).fill('RUN_NOT_AVAILABLE'));
+  assert.deepEqual(lines.filter(row => row.context_id === contextId).map(row => row.tool).sort(), diagnosticNames);
+  assert.deepEqual(lines.filter(row => row.error === 'RUN_ACTIVE_ONLY_PILOT_TOOLS_ALLOWED').map(row => [row.context_id, row.args]), [[null, {}], [null, {}]]);
+  assert.equal(lines.find(row => row.tool === 'list_directory')?.context_id, null);
+  assert.ok(lines.every(row => !Object.hasOwn(row.args, 'context_id')));
+  assert.doesNotMatch(audit, /CONFIRM_CONTEXT_OR_REQUEST_RESERVATION|Não invente nem reenvie|peça ao Xico/);
+  const snapshot = await (await fetch(`${base}/logs/api`, { headers: { authorization: `Bearer ${token}` } })).json();
+  const transactions = snapshot.transactions.filter(row => row.contextId === contextId);
+  assert.deepEqual(transactions.map(row => row.tool).sort(), diagnosticNames);
+  assert.ok(transactions.every(row => !Object.hasOwn(row.args, 'context_id')));
+  const expectedUnscoped = snapshot.transactions.filter(row => row.category === 'tool_call' && row.contextId === null).length;
+  assert.equal(snapshot.contexts.find(row => row.contextId === 'sem_contexto').totalCalls, expectedUnscoped);
+  assert.equal(snapshot.contexts.find(row => row.contextId === contextId).totalCalls, diagnosticNames.length);
+  const sameContext = await post(base, writer.token, 'initialize', { ...init, _meta: { 'com.criaelo/mcp-context-id': contextId } });
+  assert.ok(sameContext.session);
+  await post(base, writer.token, 'notifications/initialized', {}, sameContext.session);
+  assert.equal((await tool((method, params) => post(base, writer.token, method, params, sameContext.session), 'read_file', { path: file, limit: 1 })).body.result.isError, undefined);
+  const mixed = await (await fetch(`${base}/logs/api`, { headers: { authorization: `Bearer ${token}` } })).json();
+  assert.equal(mixed.contexts.find(row => row.contextId === contextId).totalCalls, diagnosticNames.length + 1);
+  assert.equal(mixed.contexts.find(row => row.contextId === 'sem_contexto').totalCalls, expectedUnscoped);
+  assert.equal(JSON.parse(execFileSync(process.execPath, ['dist/run-pilot-cli.js', 'active'], { env, encoding: 'utf8' })), null);
+  assert.ok(dir);
+  assert.equal((await tool(reservedCall, 'read_file', { path: file, limit: 1 })).body.result.isError, undefined);
+});
 
 test('mesmo endpoint mantém catálogo normal e isola o cliente OAuth durante uma tentativa', { timeout: 20_000 }, async (t) => {
   const { base, dir, env, context } = await sharedFixture(t);

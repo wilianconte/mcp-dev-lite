@@ -64,6 +64,10 @@ mcp-dev-agent  (Express + Streamable HTTP, porta 3000)
 
 `run_command` e `start_command` cobrem qualquer operação de shell; as ferramentas dedicadas (`find_files`, `search_code`, `read_files`, `multi_edit_file`, `read_image`) reduzem round-trips e tornam leitura, busca, edição e transporte de artefatos muito mais rápidos e confiáveis para o agente.
 
+### Consultas diretas no ChatGPT com LUISY
+
+No OAuth compartilhado, confirme o objetivo, o repositório, o alvo, a ref quando aplicável e um `context_id` opaco com o usuário. Passe o mesmo ID em `git_overview`, `search_code`, `read_file` ou `read_files` para agrupar o histórico das chamadas. O ID não concede permissões e não cria uma reserva. Use `start_run` somente com um `run_id` de piloto fornecido pelo Xico. Veja o [guia de escolha de ferramentas](./docs/FERRAMENTAS.md#matriz-de-decisão-rápida-qual-ferramenta-escolher) e o [fluxo de recuperação do LUISY](./docs/PILOTO-LUISY.md#consulta-direta-no-oauth-compartilhado).
+
 ### Saídas grandes e screenshots
 
 O servidor não força mais todo resultado de tool a virar uma única string. O contrato interno aceita um `CallToolResult` MCP completo, permitindo conteúdo multimodal.

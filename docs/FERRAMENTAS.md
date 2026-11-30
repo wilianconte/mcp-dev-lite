@@ -45,6 +45,8 @@ Para minimizar latência, evitar timeouts de proxy (Cloudflare/HTTP ~100s) e red
 
 ### Contexto de consulta direta no OAuth compartilhado
 
+O operador pode tornar o contexto obrigatório no servidor para clientes selecionados com `MCP_TRACKED_READ_CLIENT_IDS`. Se uma dessas quatro ferramentas responder `CONTEXT_REQUIRED`, a consulta não foi executada: peça um ID ao usuário, aguarde e use o mesmo ID na próxima chamada. Não faça a mesma leitura com outra ferramenta para contornar a recusa. Veja [como ativar leituras acompanhadas](./PILOTO-LUISY.md#ativar-leituras-acompanhadas-por-cliente-oauth).
+
 As descrições de `git_overview`, `search_code`, `read_file` e `read_files` no `tools/list` orientam quando usar cada ferramenta e como passar o mesmo `context_id` fornecido ou confirmado pelo usuário. O argumento é opcional para manter a compatibilidade e não está disponível no catálogo por token estático. As chamadas correlacionadas aparecem no histórico do painel e da auditoria; o ID não autentica o chat, não muda permissões e não cria uma tentativa supervisionada. Para erros de contexto e reserva, consulte o [fluxo de recuperação do LUISY](./PILOTO-LUISY.md#consulta-direta-no-oauth-compartilhado).
 
 ## Convenções de path

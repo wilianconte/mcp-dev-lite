@@ -391,6 +391,8 @@ function filterKpiEntriesByWindow(entries: KpiCallEntry[], windowKey: string, no
   return { list: entries.filter((e) => e.version === MCP_SERVER_VERSION), label: `Versao ${CURRENT_KPI_WINDOW} (Atual)` };
 }
 
+const preHandlerReadDenials = new Set(["CONTEXT_REQUIRED", "CONTEXT_INVALID", "CONTEXT_MISMATCH", "RUN_ACTIVE_ONLY_PILOT_TOOLS_ALLOWED"]);
+
 function computeKpiWindowMetrics(entries: KpiCallEntry[], windowKey: string, windowLabel: string): KpiWindowMetrics {
   const totalCalls = entries.length;
   const firstTimestamp = totalCalls > 0 ? entries[0].timestamp : null;
@@ -427,6 +429,7 @@ function computeKpiWindowMetrics(entries: KpiCallEntry[], windowKey: string, win
   let readFileCalls = 0;
   let readFilesCalls = 0;
   let totalReadBatchFiles = 0;
+  let readBatchSamples = 0;
 
   let totalPayloadChars = 0;
   const payloadCharsArr: number[] = [];
@@ -518,7 +521,11 @@ function computeKpiWindowMetrics(entries: KpiCallEntry[], windowKey: string, win
       readFileCalls += 1;
     } else if (e.tool === "read_files") {
       readFilesCalls += 1;
-      totalReadBatchFiles += e.batchCount ?? 1;
+      // Count policy refusals as calls/errors, not as batches reaching the handler.
+      if (!e.errorMsg || !preHandlerReadDenials.has(e.errorMsg)) {
+        readBatchSamples += 1;
+        totalReadBatchFiles += e.batchCount ?? 1;
+      }
     } else if (e.tool === "start_command") {
       startCommandCalls += 1;
       if (e.jobId) startedJobIds.add(e.jobId);
@@ -603,7 +610,7 @@ function computeKpiWindowMetrics(entries: KpiCallEntry[], windowKey: string, win
 
   const totalReadOps = readFileCalls + readFilesCalls;
   const readBatchRatioPct = totalReadOps > 0 ? round1((readFilesCalls / totalReadOps) * 100) : 0;
-  const avgFilesPerReadBatch = readFilesCalls > 0 ? round1(totalReadBatchFiles / readFilesCalls) : 0;
+  const avgFilesPerReadBatch = readBatchSamples > 0 ? round1(totalReadBatchFiles / readBatchSamples) : 0;
   const editBatchRatioPct = totalEdits > 0 ? round1((multiEditFileCalls / totalEdits) * 100) : 0;
   const avgEditsPerMultiEdit = multiEditFileCalls > 0 ? round1(totalMultiEditBlocks / multiEditFileCalls) : 0;
 

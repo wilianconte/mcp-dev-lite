@@ -25,6 +25,7 @@ const SESSION_IDLE_TTL_MS = Number(process.env.MCP_SESSION_IDLE_TTL_MS ?? 2 * 60
 const MAX_IDLE_SESSIONS = Number(process.env.MCP_MAX_IDLE_SESSIONS ?? 100);
 const LOG_PROTOCOL_EVENTS = process.env.MCP_LOG_PROTOCOL_EVENTS?.toLowerCase() === "true";
 const REQUIRE_CONTEXT_ID = process.env.MCP_REQUIRE_CONTEXT_ID?.toLowerCase() === "true";
+const trackedReadClientIds = new Set((process.env.MCP_TRACKED_READ_CLIENT_IDS ?? "").split(",").map(id => id.trim()).filter(Boolean));
 const pilotDirectory = process.env.MCP_RUN_PILOT_DATA_DIR?.trim();
 const sharedPilot = process.env.MCP_RUN_PILOT_SHARED?.toLowerCase() === "true";
 const pilotOnly = Boolean(pilotDirectory) && !sharedPilot;
@@ -102,6 +103,10 @@ const directDiagnosticGuidance =
   "Use um context_id fornecido ou confirmado pelo usuário, opaco e sem segredos. Se o escopo e o context_id já estiverem confirmados, reutilize-os sem perguntar. " +
   "Sem reserva ativa para o cliente OAuth, use git_overview, search_code, read_file e read_files conforme a tarefa e passe o mesmo context_id em cada chamada.";
 const toolContextRecovery = {
+  CONTEXT_REQUIRED: {
+    action: "ASK_USER_FOR_CONTEXT",
+    guidance: "A leitura não foi executada. Peça ao usuário que informe ou confirme um context_id opaco e sem segredos. Aguarde a resposta antes de tentar novamente. Reutilize o mesmo ID nas leituras da tarefa. Não invente um ID nem troque de ferramenta para contornar a recusa.",
+  },
   CONTEXT_INVALID: {
     action: "CORRECT_TOOL_CONTEXT",
     guidance: "Confirme com o usuário um context_id válido e corrija o argumento da ferramenta. Use um ID opaco, sem segredos, de 1 a 128 caracteres: comece com letra ASCII ou dígito e use apenas letras ASCII, dígitos ou ._~-. Não use sem_contexto.",
@@ -116,6 +121,7 @@ const toolContextRecovery = {
 function buildServer(context: AuditRequestContext = {}): McpServer {
   const hasRunTools = Boolean(pilot && (pilotOnly || context.authType === "oauth"));
   const directDiagnostics = sharedPilot && hasRunTools;
+  const trackedReads = directDiagnostics && context.clientId !== undefined && trackedReadClientIds.has(context.clientId);
   const startInstructions = "start_run não cria reserva nem inicia consulta direta. Use somente o run_id fornecido pelo Xico para uma reserva válida. ";
   const runInstructions = startInstructions + (executorBridge
     ? "No catálogo, use start_run, consulte list_plan_modules e finalize com finish_run. No executor, use start_run, record_progress e finalize com finish_run com report_kind executor."
@@ -126,7 +132,8 @@ function buildServer(context: AuditRequestContext = {}): McpServer {
       instructions: pilotOnly ? runInstructions + " Não execute comandos nem altere arquivos." :
         (directDiagnostics ? runInstructions +
           " O servidor restringe as ferramentas gerais enquanto houver reserva para o cliente OAuth. " +
-          directDiagnosticGuidance + " O argumento context_id correlaciona telemetria e não autentica uma janela nem substitui o run_id.\n" : "") +
+          directDiagnosticGuidance + " O argumento context_id correlaciona telemetria e não autentica uma janela nem substitui o run_id. " +
+          (trackedReads ? "Neste cliente, se não houver contexto vinculado no transporte, as quatro leituras retornam CONTEXT_REQUIRED até receber um context_id. Peça o ID ao usuário se ainda não foi confirmado; não use outra ferramenta para contornar a recusa.\n" : "\n") : "") +
         `Servidor de desenvolvimento na VM (${tools.length} ferramentas gerais). Use as ferramentas conforme a tarefa:\n` +
         "1. LOCALIZACAO E EXISTENCIA DE CAMINHOS: Para checar se 1 ou mais arquivos/diretorios existem (sem erro ENOENT), use stat_path (ou read_file com allow_missing=true). Use find_files para localizar arquivos ou worktrees por nome, substring ou glob, aceitando alternancia com '|' (ex.: pattern='sidebar', pattern='*inbox*|*media*|*.spec.ts', max_depth=1..10; tambem lista diretorios de topo correspondentes e busca automaticamente em .sdd/.superpowers) e list_directory (com pattern opcional para filtrar por nome/glob e max_depth de 1 a 4) para explorar a estrutura de pastas. Nunca use find/ls/test via run_command.\n" +
         "2. BUSCA EM CODIGO: Use SEMPRE search_code (ripgrep nativo) para buscar texto/regex dentro de arquivos. Passe o path mais especifico possivel (ex.: '/root/repos/app/src') e use fixed_strings=true ao buscar trechos literais com (), {}, [] ou $.\n" +
@@ -179,7 +186,7 @@ function buildServer(context: AuditRequestContext = {}): McpServer {
       tool.name,
       guidance ? {
         ...config,
-        description: `${config.description} Para consulta direta, use esta ferramenta para ${guidance}. Passe o mesmo context_id fornecido ou confirmado pelo usuário nas leituras da tarefa.`,
+        description: `${config.description} Para consulta direta, use esta ferramenta para ${guidance}. Passe o mesmo context_id fornecido ou confirmado pelo usuário nas leituras da tarefa.${trackedReads ? " Sem contexto vinculado no transporte ou fornecido na chamada, retorna CONTEXT_REQUIRED sem executar. Peça o ID ao usuário e aguarde a confirmação." : ""}`,
         inputSchema: { ...config.inputSchema, context_id: contextIdArgument },
       } : config,
       async (args: Record<string, unknown>, extra) => {
@@ -194,6 +201,7 @@ function buildServer(context: AuditRequestContext = {}): McpServer {
           else if (contextId && requestedContextId !== contextId) error = "CONTEXT_MISMATCH";
           else contextId = requestedContextId;
         }
+        if (!error && guidance && trackedReads && !contextId) error = "CONTEXT_REQUIRED";
         const auditBase = {
           tool: tool.name,
           args: error ? {} : handlerArgs,
@@ -212,7 +220,7 @@ function buildServer(context: AuditRequestContext = {}): McpServer {
             monitor.finishToolCall(txId, { error });
             // Negar sem guardar argumentos fornecidos pelo cliente.
             await auditToolCall({ ...auditBase, error });
-            if (error === "CONTEXT_INVALID" || error === "CONTEXT_MISMATCH") {
+            if (error === "CONTEXT_REQUIRED" || error === "CONTEXT_INVALID" || error === "CONTEXT_MISMATCH") {
               const { action, guidance } = toolContextRecovery[error];
               return {
                 content: [{ type: "text" as const, text: error }, { type: "text" as const, text: guidance }],

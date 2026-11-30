@@ -179,7 +179,7 @@ test('instância isolada do piloto aceita OAuth sem header custom, mas não ferr
   assert.match(audit, /finish_run/); assert.doesNotMatch(audit, /catalog-private-synthetic-name|synthetic-static-not-for-pilot/);
 });
 
-async function sharedFixture(t, executorBridge = false) {
+async function sharedFixture(t, executorBridge = false, trackedClients = '') {
   const port = await portOnLoopback();
   const base = `http://127.0.0.1:${port}`;
   const dir = await mkdtemp(path.join(os.tmpdir(), 'mcp-run-shared-'));
@@ -191,7 +191,7 @@ async function sharedFixture(t, executorBridge = false) {
     if (child.exitCode === null && child.signalCode === null) { child.kill(); await once(child, 'close'); }
   };
   const startServer = async (bridge) => {
-    child = spawn(process.execPath, ['dist/server.js'], { env: { ...env, MCP_EXECUTOR_BRIDGE: String(bridge),
+    child = spawn(process.execPath, ['dist/server.js'], { env: { ...env, MCP_EXECUTOR_BRIDGE: String(bridge), MCP_TRACKED_READ_CLIENT_IDS: trackedClients,
       HOST: '127.0.0.1', PORT: String(port), PUBLIC_URL: base, MCP_AUDIT_LOG_PATH: auditPath,
       MCP_AUTH_TOKEN: token, OAUTH_APPROVAL_PASSWORD: password, MCP_AUDIT_STDERR: 'false' }, stdio: ['ignore', 'pipe', 'pipe'] });
     child.stdout.resume(); child.stderr.resume();
@@ -212,13 +212,81 @@ async function sharedFixture(t, executorBridge = false) {
     await post(base, value, 'notifications/initialized', {}, r.session);
     return (method, params) => post(base, value, method, params, r.session);
   };
-  const restart = async (bridge) => { await stopServer(); await startServer(bridge); };
+  const restart = async (bridge, nextTrackedClients = trackedClients) => { await stopServer(); trackedClients = nextTrackedClients; await startServer(bridge); };
   return { base, dir, auditPath, env, context, restart };
 }
 
 const names = async (rpc) => new Set((await rpc('tools/list', {})).body.result.tools.map((v) => v.name));
 const tool = (rpc, name, args) => rpc('tools/call', { name, arguments: args });
 const catalogTools = ['start_run', 'list_plan_modules', 'finish_run'];
+
+test('leituras acompanhadas pedem contexto antes do handler e preservam clientes legados', { timeout: 20_000 }, async (t) => {
+  const { base, dir, env, context, restart, auditPath } = await sharedFixture(t, true);
+  const tracked = await oauth(base, 'tracked');
+  const legacy = await oauth(base, 'legacy');
+  await restart(true, ` ${tracked.clientId} `);
+  const rpc = await context(tracked.token); // No context required at initialize.
+  const catalog = (await rpc('tools/list', {})).body.result.tools;
+  const absent = `${dir}/missing-target-not-to-log`;
+  const file = 'package.json';
+  for (const [name, args] of [
+    ['git_overview', { path: absent }],
+    ['search_code', { path: absent, pattern: 'fixture' }],
+    ['read_file', { path: absent, allow_missing: true }],
+    ['read_files', { files: [{ path: absent }] }],
+  ]) {
+    const entry = catalog.find(x => x.name === name);
+    const result = (await tool(rpc, name, args)).body.result;
+    assert.equal(result.isError, true);
+    assert.deepEqual(result.structuredContent, { code: 'CONTEXT_REQUIRED', action: 'ASK_USER_FOR_CONTEXT' });
+    assert.equal(result.content[0].text, 'CONTEXT_REQUIRED');
+    assert.match(result.content[1].text, /usuário.*context_id/i);
+    assert.doesNotMatch(JSON.stringify(result), /missing-target-not-to-log/);
+    assert.match(entry.description, /CONTEXT_REQUIRED/);
+    assert.ok(!entry.inputSchema.required?.includes('context_id'), 'schema deve permitir a recusa com orientação');
+  }
+  const contextId = 'diagnostico-fixture';
+  const readKpis = async () => (await (await fetch(`${base}/logs/api`, { headers: { authorization: `Bearer ${token}` } })).json()).kpis.current;
+  const deniedKpis = await readKpis();
+  assert.equal(deniedKpis.reliability.totalCalls, 4);
+  assert.equal(deniedKpis.batching.readFilesCalls, 1);
+  assert.equal(deniedKpis.batching.avgFilesPerReadBatch, 0);
+  const batch = { files: [{ path: file, limit: 1 }, { path: 'package-lock.json', limit: 1 }], context_id: contextId };
+  assert.equal((await tool(rpc, 'read_files', batch)).body.result.isError, undefined);
+  const mixedKpis = await readKpis();
+  assert.equal(mixedKpis.reliability.totalCalls, 5);
+  assert.equal(mixedKpis.batching.readFilesCalls, 2);
+  assert.equal(mixedKpis.batching.avgFilesPerReadBatch, 2);
+  assert.equal((await tool(rpc, 'read_file', { path: file, limit: 1, context_id: contextId })).body.result.isError, undefined);
+  assert.equal((await tool(rpc, 'search_code', { path: file, pattern: 'mcp-dev-agent', context_id: contextId })).body.result.isError, undefined);
+  assert.equal((await tool(rpc, 'read_file', { path: file, context_id: 'sem_contexto' })).body.result.structuredContent?.code, 'CONTEXT_INVALID');
+
+  const loop = await post(base, tracked.token, 'initialize', { ...init, _meta: { 'com.criaelo/mcp-context-id': contextId } });
+  assert.ok(loop.session);
+  await post(base, tracked.token, 'notifications/initialized', {}, loop.session);
+  const bound = (method, params) => post(base, tracked.token, method, params, loop.session);
+  assert.equal((await tool(bound, 'read_file', { path: file, limit: 1 })).body.result.isError, undefined);
+  assert.equal((await tool(bound, 'read_file', { path: file, context_id: 'another' })).body.result.structuredContent?.code, 'CONTEXT_MISMATCH');
+  for (const identity of [legacy.token, token]) {
+    assert.equal((await tool(await context(identity), 'read_file', { path: file, limit: 1 })).body.result.isError, undefined);
+  }
+
+  const runId = randomUUID();
+  const store = openRunStore(path.join(env.MCP_RUN_PILOT_DATA_DIR, 'runs.sqlite'), Date.now, { executorBridge: true });
+  t.after(() => store.close());
+  store.reserve({ runId, taskId: 'listar', bindingId: 'cccc-epoch-1', writer: tracked.clientId, deadlineMs: Date.now() + 60_000,
+    chatUrl: 'https://chatgpt.com/g/g-p-0123456789abcdef0123456789abcdef-fixture/c/01234567-abcd-4123-a123-0123456789ab',
+  }, () => ({ sha256: 'a'.repeat(64), modules: ['fixture-only'] }));
+  assert.equal((await tool(rpc, 'read_file', { path: file })).body.result.content[0].text, 'RUN_ACTIVE_ONLY_PILOT_TOOLS_ALLOWED');
+  assert.equal((await tool(rpc, 'start_run', { run_id: runId })).body.result.isError, undefined);
+  const audit = await readFile(auditPath, 'utf8');
+  const rows = audit.trim().split('\n').map(line => JSON.parse(line));
+  assert.doesNotMatch(audit, /missing-target-not-to-log/);
+  assert.deepEqual(rows.filter(x => x.error === 'CONTEXT_REQUIRED').map(x => [x.context_id, x.args]), Array.from({ length: 4 }, () => [null, {}]));
+  assert.deepEqual(rows.filter(x => x.context_id === contextId && !x.error).map(x => x.tool), ['read_files', 'read_file', 'search_code', 'read_file']);
+  const snapshot = await (await fetch(`${base}/logs/api`, { headers: { authorization: `Bearer ${token}` } })).json();
+  assert.equal(snapshot.contexts.find(x => x.contextId === contextId).totalCalls, 5); // Includes the denied mismatch on the bound session.
+});
 
 test('consulta direta com OAuth recebe orientação de recuperação e correlaciona leituras sem reservar um piloto', { timeout: 20_000 }, async (t) => {
   const { base, dir, auditPath, context, env } = await sharedFixture(t, true);

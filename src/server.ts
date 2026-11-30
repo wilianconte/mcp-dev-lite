@@ -27,7 +27,9 @@ const REQUIRE_CONTEXT_ID = process.env.MCP_REQUIRE_CONTEXT_ID?.toLowerCase() ===
 const pilotDirectory = process.env.MCP_RUN_PILOT_DATA_DIR?.trim();
 const sharedPilot = process.env.MCP_RUN_PILOT_SHARED?.toLowerCase() === "true";
 const pilotOnly = Boolean(pilotDirectory) && !sharedPilot;
+const executorBridge = process.env.MCP_EXECUTOR_BRIDGE === "true";
 if (sharedPilot && !pilotDirectory) throw new Error("RUN_PILOT_SHARED_REQUIRES_DATA_DIR");
+if (executorBridge && !pilotDirectory) throw new Error("EXECUTOR_BRIDGE_REQUIRES_RUN_PILOT_DATA_DIR");
 
 if (!AUTH_TOKEN) {
   console.error(
@@ -49,7 +51,7 @@ if (pilotDirectory && (!path.isAbsolute(pilotDirectory) || path.normalize(pilotD
 }
 const runData = pilotDirectory && pilotModule ? pilotModule.privateRunDirectory(pilotDirectory) : undefined;
 const DATA_DIR = pilotOnly && runData ? runData : legacyDataDir;
-const pilot = runData && pilotModule ? pilotModule.openRunStore(path.join(runData, "runs.sqlite")) : undefined;
+const pilot = runData && pilotModule ? pilotModule.openRunStore(path.join(runData, "runs.sqlite"), Date.now, { executorBridge }) : undefined;
 if (pilotOnly) process.env.MCP_AUDIT_LOG_PATH = path.join(DATA_DIR, "audit.jsonl");
 const generalInFlight = new Map<string, number>();
 function isReservedWriter(clientId: string | undefined, type: AuthContext["type"] | undefined): boolean {
@@ -87,11 +89,14 @@ const toolDescriptors = tools.map((tool) => ({
 /** Cria uma instancia do servidor MCP com todas as ferramentas registradas. */
 function buildServer(context: AuditRequestContext = {}): McpServer {
   const hasRunTools = Boolean(pilot && (pilotOnly || context.authType === "oauth"));
+  const bridgeInstructions = "Use start_run para a reserva. No catálogo, consulte list_plan_modules e finalize com finish_run. No executor, use record_progress e finalize com finish_run com report_kind executor.";
   const server = new McpServer(
     { name: "mcp-dev-agent", version: MCP_SERVER_VERSION },
     {
-      instructions: pilotOnly ? "Piloto de leitura com ID de execução. Use start_run, depois list_plan_modules e por último finish_run. Não execute comandos nem altere arquivos." :
-        (hasRunTools ? "Quando receber um run_id de piloto, use apenas start_run, list_plan_modules e finish_run. O servidor restringe as ferramentas gerais enquanto houver reserva para o cliente OAuth.\n" : "") +
+      instructions: pilotOnly ? (executorBridge ? bridgeInstructions + " Não execute comandos nem altere arquivos."
+        : "Piloto de leitura com ID de execução. Use start_run, depois list_plan_modules e por último finish_run. Não execute comandos nem altere arquivos.") :
+        (hasRunTools ? (executorBridge ? bridgeInstructions : "Quando receber um run_id de piloto, use apenas start_run, list_plan_modules e finish_run.") +
+          " O servidor restringe as ferramentas gerais enquanto houver reserva para o cliente OAuth.\n" : "") +
         `Servidor de desenvolvimento na VM (${tools.length} ferramentas gerais). Use as ferramentas conforme a tarefa:\n` +
         "1. LOCALIZACAO E EXISTENCIA DE CAMINHOS: Para checar se 1 ou mais arquivos/diretorios existem (sem erro ENOENT), use stat_path (ou read_file com allow_missing=true). Use find_files para localizar arquivos ou worktrees por nome, substring ou glob, aceitando alternancia com '|' (ex.: pattern='sidebar', pattern='*inbox*|*media*|*.spec.ts', max_depth=1..10; tambem lista diretorios de topo correspondentes e busca automaticamente em .sdd/.superpowers) e list_directory (com pattern opcional para filtrar por nome/glob e max_depth de 1 a 4) para explorar a estrutura de pastas. Nunca use find/ls/test via run_command.\n" +
         "2. BUSCA EM CODIGO: Use SEMPRE search_code (ripgrep nativo) para buscar texto/regex dentro de arquivos. Passe o path mais especifico possivel (ex.: '/root/repos/app/src') e use fixed_strings=true ao buscar trechos literais com (), {}, [] ou $.\n" +
@@ -121,7 +126,7 @@ function buildServer(context: AuditRequestContext = {}): McpServer {
         await auditToolCall({ ...meta, error });
         return { content: [{ type: "text" as const, text: error }], isError: true };
       }
-    });
+    }, { executorBridge });
     if (pilotOnly) return server;
   }
 
@@ -755,5 +760,6 @@ app.listen(PORT, HOST, () => {
   console.log(`MCP dev-agent ouvindo em http://${HOST}:${PORT}/mcp`);
   console.log(`Painel de acompanhamento em tempo real: http://${HOST}:${PORT}/logs`);
   console.log(`OAuth: issuer ${PUBLIC_URL} | ${pilotOnly ? "piloto: somente access token OAuth" : "auth via token estatico OU access token OAuth"}`);
-  console.log(`Ferramentas: ${pilotOnly ? "start_run, list_plan_modules, finish_run" : tools.map((t) => t.name).join(", ") + (sharedPilot ? "; somente OAuth: start_run, list_plan_modules, finish_run" : "")}`);
+  const runTools = "start_run, list_plan_modules, finish_run" + (executorBridge ? ", record_progress" : "");
+  console.log(`Ferramentas: ${pilotOnly ? runTools : tools.map((t) => t.name).join(", ") + (sharedPilot ? "; somente OAuth: " + runTools : "")}`);
 });

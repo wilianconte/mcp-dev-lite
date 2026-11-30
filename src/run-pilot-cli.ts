@@ -11,13 +11,14 @@ const help = `Controle local do piloto LUISY (MCP_RUN_PILOT_DATA_DIR obrigatóri
   new-request [prazo_segundos:600]  (gera runId e prazo UTC; preserve ambos)
   clients
   reserve RUN_ID TASK_ID BINDING_ID CHAT_URL OAUTH_CLIENT_ID PRAZO_UTC_ISO [--catalog-stdin]
+  reserve-executor RUN_ID TASK_ID BINDING_ID CHAT_URL OAUTH_CLIENT_ID PRAZO_UTC_ISO (MCP_EXECUTOR_BRIDGE=true)
   active | status RUN_ID
   delivery RUN_ID confirmed EVENT_ID | delivery RUN_ID ambiguous [EVENT_ID]
   verify RUN_ID | wait RUN_ID [janela_segundos:300]
   release RUN_ID chat_idle_confirmed|operator_reconciled|cancelled
   kpis DE_UTC ATÉ_UTC    (AAAA-MM-DD, fim exclusivo)
   retention [--apply]   (sem opção é simulação)
-wait: 0 aceito, 3 pendente/indeterminado, 4 resultado rejeitado/bloqueado/falhou; não libera a reserva.`;
+wait: 0 aceito, 3 pendente/indeterminado, 4 resultado rejeitado/bloqueado/falhou, 5 relato do executor recebido para revisão; não libera a reserva.`;
 
 function print(value: unknown) { process.stdout.write(JSON.stringify(value, null, 2) + "\n"); }
 function bad(): never { throw new RunPilotError("INVALID_COMMAND_OR_ARGUMENTS"); }
@@ -58,23 +59,27 @@ function listClients(dir: string) {
 
 function report(store: RunStore, from: string, to: string) {
   const daily = store.kpis(from, to);
-  const versions = new Map<string, Record<string, number>>();
-  for (const { day: _day, version, ...counters } of daily) {
+  const cohorts = new Map<string, Pick<(typeof daily)[number], "version" | "kind"> & { counts: Record<string, number> }>();
+  for (const { day: _day, version, kind, ...counters } of daily) {
     void _day;
-    const sum = versions.get(version) ?? {};
-    for (const [k, v] of Object.entries(counters)) sum[k] = (sum[k] ?? 0) + v;
-    versions.set(version, sum);
+    const key = `${version}:${kind}`;
+    const cohort = cohorts.get(key) ?? { version, kind, counts: {} };
+    for (const [k, v] of Object.entries(counters)) cohort.counts[k] = (cohort.counts[k] ?? 0) + v;
+    cohorts.set(key, cohort);
   }
   const ratio = (count: number, total: number) => total ? count / total : null;
-  const byVersion = Array.from(versions, ([version, c]) => ({ version, counts: c, sampleReady: c.runs >= 20 && c.open === 0,
-    rates: { deliveredPerRun: ratio(c.delivered, c.runs), ambiguousPerRun: ratio(c.ambiguous, c.runs), startedPerRun: ratio(c.started, c.runs),
-      reportedPerStarted: ratio(c.reported, c.started), acceptedPerRun: ratio(c.accepted, c.runs),
-      rejectedPerVerified: ratio(c.rejected, c.accepted + c.rejected), overduePerRun: ratio(c.deadlineExceeded, c.runs) },
-    meanMs: { delivery: ratio(c.deliveryMsSum, c.deliverySamples), start: ratio(c.startMsSum, c.startSamples),
-      execution: ratio(c.executionMsSum, c.executionSamples), verification: ratio(c.validationMsSum, c.validationSamples),
-      endToEndAccepted: ratio(c.endToEndMsSum, c.endToEndSamples) },
-  }));
-  return { schemaVersion: 1, fromUtc: from, toUtcExclusive: to, cohort: "utc_reservation_day_by_version", byVersion, daily };
+  const byVersion = Array.from(cohorts.values(), ({ version, kind, counts: c }) => {
+    const catalog = kind === "catalog";
+    return { version, kind, counts: c, sampleReady: catalog ? c.runs >= 20 && c.open === 0 : null,
+      rates: { deliveredPerRun: ratio(c.delivered, c.runs), ambiguousPerRun: ratio(c.ambiguous, c.runs), startedPerRun: ratio(c.started, c.runs),
+        reportedPerStarted: ratio(c.reported, c.started), acceptedPerRun: catalog ? ratio(c.accepted, c.runs) : null,
+        rejectedPerVerified: catalog ? ratio(c.rejected, c.accepted + c.rejected) : null, overduePerRun: ratio(c.deadlineExceeded, c.runs) },
+      meanMs: { delivery: ratio(c.deliveryMsSum, c.deliverySamples), start: ratio(c.startMsSum, c.startSamples),
+        execution: ratio(c.executionMsSum, c.executionSamples), verification: ratio(c.validationMsSum, c.validationSamples),
+        endToEndAccepted: ratio(c.endToEndMsSum, c.endToEndSamples) },
+    };
+  });
+  return { schemaVersion: 2, fromUtc: from, toUtcExclusive: to, cohort: "utc_reservation_day_by_version_and_kind", byVersion, daily };
 }
 
 async function waitForResult(store: RunStore, id: string, seconds: number) {
@@ -83,9 +88,11 @@ async function waitForResult(store: RunStore, id: string, seconds: number) {
   let last = "";
   for (;;) {
     let run = store.status(id);
-    if (run.releasedAtMs === null && run.delivery === "confirmed" && run.result?.status === "ok" && run.validation === null) run = store.verify(id);
+    const received = run.delivery === "confirmed" && run.result?.status === "ok";
+    if (run.kind === "catalog" && received && run.releasedAtMs === null && run.validation === null) run = store.verify(id);
     const progress = JSON.stringify({ runId: run.runId, waiting: run.waiting, delivery: run.delivery, alerts: run.alerts });
     if (progress !== last) { process.stderr.write(progress + "\n"); last = progress; }
+    if (run.kind === "executor" && received) { print(run); return 5; }
     if (run.validation === "accepted") { print(run); return 0; }
     if (run.validation === "rejected" || (run.result && run.result.status !== "ok")) { print(run); return 4; }
     const remaining = Math.min(stop, run.deadlineMs) - Date.now();
@@ -108,19 +115,27 @@ async function main(args: string[]) {
     ? path.resolve(process.env.MCP_DATA_DIR || "data") : dir;
   const [command, ...a] = args;
   if (command === "clients" && a.length === 0) { print(listClients(oauthDir)); return 0; }
-  const store = openRunStore(path.join(dir, "runs.sqlite"));
+  const executorBridge = process.env.MCP_EXECUTOR_BRIDGE === "true";
+  const store = openRunStore(path.join(dir, "runs.sqlite"), Date.now, { executorBridge });
   try {
     const fromStdin = command === "reserve" && a.at(-1) === "--catalog-stdin";
     if (fromStdin) a.pop();
-    if (command === "reserve" && a.length === 6) {
+    if ((command === "reserve" || command === "reserve-executor") && a.length === 6) {
       const [runId, taskId, bindingId, chatUrl, writer, deadline] = a;
       const deadlineMs = Date.parse(deadline);
       if (!Number.isFinite(deadlineMs) || new Date(deadlineMs).toISOString() !== deadline) bad();
-      const bytes = fromStdin ? catalogFromStdin() : undefined;
-      print(store.reserve({ runId, taskId, bindingId, chatUrl, writer, deadlineMs }, () => {
+      const input = { runId, taskId, bindingId, chatUrl, writer, deadlineMs };
+      const approveWriter = () => {
         if (!listClients(oauthDir).some((c) => c.clientId === writer)) throw new RunPilotError("PILOT_WRITER_NOT_APPROVED");
-        return bytes ? snapshotFromCatalogBytes(bytes) : loadPlanSnapshot();
-      }));
+      };
+      if (command === "reserve-executor") print(store.reserveExecutor(input, approveWriter));
+      else {
+        const bytes = fromStdin ? catalogFromStdin() : undefined;
+        print(store.reserve(input, () => {
+          approveWriter();
+          return bytes ? snapshotFromCatalogBytes(bytes) : loadPlanSnapshot();
+        }));
+      }
     } else if (command === "active" && a.length === 0) print(store.active());
     else if (command === "status" && a.length === 1) print(store.status(a[0]));
     else if (command === "delivery" && ((a[1] === "confirmed" && a.length === 3) || (a[1] === "ambiguous" && [2,3].includes(a.length)))) {

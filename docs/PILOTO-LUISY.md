@@ -25,6 +25,52 @@ Ferramentas remotas: `start_run({run_id})`, `list_plan_modules({run_id})`, `fini
 5. `node dist/run-pilot-cli.js wait <run_id> 300`: consulta local com espera de 5 s até 30 s. Verifica automaticamente um relato `ok` só se a entrega foi confirmada; a comparação exata com o snapshot rejeita omissões, extras, IDs duplicados e recibo errado. `status` é somente leitura do registro; `verify` faz a mesma verificação explícita. Códigos de `wait`: `0` aceito, `3` pendente/indeterminado, `4` rejeição/falha/bloqueio. Use `active`/`status` para retomar depois de reiniciar o controlador, sem reenviar. Um relato válido não indica que a interface do ChatGPT já terminou de gerar texto.
 6. Prazos iniciais desde reserva: entrega 60 s, início do LUISY 180 s, resultado até o prazo configurado (600 s por padrão); verificação, 120 s após relato `ok`. Ausência de sinal não comprova espera por consentimento ou travamento. O prazo final deixa a reserva intacta e recusa um primeiro resultado tardio. Use `release <run_id> chat_idle_confirmed` só após confirmar que poderá reutilizar o chat, ou `operator_reconciled`/`cancelled` após decisão explícita. Isso não cancela o ChatGPT remotamente. Não abra outro chat em paralelo nem alegue isolamento entre janelas que compartilham a mesma identidade OAuth.
 
+## Retorno do executor em teste local
+
+Prefira uma instância de teste do piloto com um `MCP_RUN_PILOT_DATA_DIR` novo, privado e isolado. Use `MCP_EXECUTOR_BRIDGE=true` no servidor e na CLI do teste. Sem o opt-in, ficam disponíveis as três ferramentas e o schema de resultado do catálogo. O opt-in acrescenta `record_progress` para OAuth e as duas formas de relato do executor a `finish_run`. A regra de uma reserva ativa e o bloqueio das ferramentas gerais para o OAuth reservado continuam valendo. A identidade da janela permanece `chatOrigin: unattested`.
+
+```text
+node dist/run-pilot-cli.js reserve-executor RUN_ID TASK_ID BINDING_ID CHAT_URL OAUTH_CLIENT_ID PRAZO_UTC_ISO
+```
+
+A reserva `executor` usa o mesmo teste de aprovação de cliente OAuth e o mesmo prazo UTC absoluto de `reserve`. Repetir os mesmos argumentos recupera a reserva. Um `run_id` usado para uma reserva de catálogo conflita com `reserve-executor`. A reserva do executor dispensa o catálogo e usa `start_run` antes de registrar checkpoints ou resultado.
+
+```text
+record_progress({
+  run_id,
+  progress: {
+    seq: 1..32,
+    stage: "analysis" | "implementation" | "verification" | "handoff",
+    state: "in_progress" | "blocked" | "done",
+    evidenceRef?: "label-opaco"
+  }
+})
+finish_run({ run_id, result: { report_kind: "executor", status: "ok", summary, evidenceRefs } })
+finish_run({ run_id, result: { report_kind: "executor", status: "blocked" | "failed", code, summary } })
+```
+
+- O primeiro checkpoint usa `seq: 1` e cada novo checkpoint avança uma posição. O replay idêntico de qualquer sequência registrada devolve o recibo original enquanto a reserva estiver aberta. Reusar a sequência com outro conteúdo, pular posição ou repetir o conteúdo do checkpoint anterior como novidade gera erro. O prazo absoluto e a primeira finalização encerram a gravação de novos checkpoints.
+- `summary` deve conter texto e caber em 6000 bytes UTF-8. `evidenceRefs` aceita até 12 referências distintas. Os labels têm até 128 caracteres, começam com letra ASCII ou dígito e admitem letras, dígitos e `._:~-`. Use identificadores opacos. O servidor armazena os labels como texto e não os abre como URL, caminho ou artefato executável. Para `blocked` ou `failed`, os códigos são `cannot_complete`, `source_unavailable` e `tool_error`.
+- `status RUN_ID` lê o relato e o último checkpoint no SQLite privado. O replay idêntico do relato devolve o mesmo recibo. A auditoria registra o `run_id` e o resultado sanitizado da chamada. Resumos, referências e recibos ficam fora da auditoria e dos alertas. O expurgo da tentativa liberada remove também seus checkpoints.
+- Continue registrando a entrega só após confirmação pelo procedimento acima. O relato aguarda entrega em `result_waiting_for_delivery` e passa a `result_reported` após confirmação. Para um relato `ok` do executor com entrega confirmada, `wait` imprime o status e sai com **5**, recebido para revisão. Os códigos anteriores continuam disponíveis, inclusive **4** para falha ou bloqueio. Após a confirmação da entrega, `verify` devolve `EXECUTOR_REVIEW_REQUIRED`. O aceite fica pendente de revisão humana e o fluxo não libera a reserva nem dispara continuação automática. Os prazos de entrega, início e relato valem para o executor. O prazo de verificação de 120 s é exclusivo do catálogo.
+
+### Migração e rollback de um banco existente
+
+A primeira abertura com opt-in, inclusive pela CLI, migra o SQLite de `user_version=1` para `2` em uma transação. Um processo da versão anterior com o banco já aberto não detecta essa troca. Qualquer migração ou rollback de um banco existente exige autorização operacional específica.
+
+1. Para migrar, bloqueie o tráfego e novas reservas. Reconcilie o chat e o ledger e encerre qualquer tentativa ativa. Confirme que a guarda está vazia. Pare o servidor anterior e todos os processos que escrevem no banco, inclusive CLI e retenção.
+2. Com todos os escritores parados, faça um backup SQLite consistente e privado. Registre o `user_version` e o estado da guarda, da reserva e do ledger no momento do backup. Só então abra o banco com o binário novo e confira o schema e a guarda antes de retomar o tráfego. Nunca misture escritores antigos e novos no mesmo arquivo.
+3. Para avaliar rollback, congele entradas e novas reservas e pare todos os escritores. Preserve uma cópia consistente e privada do v2. Reconcilie o chat e todo o delta de reservas desde o backup, incluindo tentativas que ficaram ativas ou foram removidas e suas liberações. Valide o backup v1 em uma cópia e confira a guarda ativa dessa cópia contra o estado reconciliado antes de retomar qualquer tráfego.
+4. Considere restaurar v1 somente quando puder garantir a segurança da retomada e confirmar que ambas as visões estão sem reservas ativas. Se isso não puder ser garantido, não restaure v1 por automação. Mantenha o binário novo com a flag desligada sob controle do operador e escale a decisão.
+
+### Recuperação após reinício com a flag desligada
+
+Desligar a flag preserva o schema v2 e os registros. Antes de desligar a flag de forma planejada, reconcilie e libere a tentativa do executor. Se o servidor reiniciar inesperadamente com a flag desligada e uma reserva do executor ativa, a guarda continua restringindo o cliente OAuth reservado no modo compartilhado. A reserva permanece ativa após qualquer timeout.
+
+1. Com o binário novo e a flag desligada, leia a reserva com `active` e `status RUN_ID` e reconcilie o chat e o ledger.
+2. Mantenha o servidor com a flag desligada. Aplique o opt-in somente ao comando local de liberação autorizado, por exemplo `MCP_EXECUTOR_BRIDGE=true node dist/run-pilot-cli.js release RUN_ID operator_reconciled` após a reconciliação.
+3. Com a flag desligada, confirme `active` igual a `null` e confira a liberação em `status RUN_ID` antes de retomar o catálogo ou reutilizar o chat.
+
 ## KPIs e revisão periódica
 
 A fonte de verdade é `runs.sqlite` — uma linha por tentativa reservada e fatos por etapa; o JSONL e `/logs` permanecem para diagnóstico de chamadas. Backoff, retry idêntico, reconexão, `tools/list` e recargas não contam como tentativas adicionais. Relatórios contêm apenas agregados, sem prompt, catálogo, tokens ou URLs dos chats.
@@ -36,10 +82,11 @@ node dist/run-pilot-cli.js retention
 node dist/run-pilot-cli.js retention --apply
 ```
 
-- **Funil:** entregas confirmadas, episódios de envio ambíguo (no máximo 1 por tentativa) e inícios do LUISY divididos por reservas. Relatos divididos por inícios. Aceitos por reservas; rejeitados divididos por verificações (`aceitos + rejeitados`). Reporte também falhas, bloqueios, reservas abertas e encerradas sem conclusão.
-- **Prazo:** tentativas que ultrapassaram pelo menos um prazo de etapa / reservas. Uma tentativa conta uma vez. Falta de evidência não equivale a janela travada. Abertas são coorte provisória.
-- **Latências:** médias e número de amostras para confirmação da entrega e primeiro início (desde reserva), execução (início → relato), verificação (relato → decisão) e ponta a ponta só nas aceitas; denominador zero retorna `null`. Coortes por **dia UTC da reserva e versão**, não pelo dia da confirmação.
-- **Cadência:** semanalmente compare janelas completas equivalentes de sete dias (mesma natureza de tarefa); registre contagens, taxas, latências e versão. A primeira amostra é baseline, não tendência. `sampleReady` exige pelo menos 20 reservas e nenhuma aberta na versão/janela; se não atingir, amplie para 28 dias e informe a amostra, sem declarar melhoria ou degradação. Como gatilho inicial para investigação use queda de 5 pontos percentuais no aceite, aumento de 5 pontos em ambiguidades/atrasos ou alta de 20% na latência ponta a ponta, sempre acompanhada das contagens.
-- **Expurgo:** semanalmente rode a simulação, revise as contagens e aplique apenas sob a política aprovada. Detalhes de tentativas liberadas ficam 30 dias após liberação; nenhuma aberta é eliminada. Numa única transação o expurgo preserva os totais e somas por dia/versão sem IDs e remove os detalhes. A série agregada fica 180 dias por coorte de reserva e expira após esse prazo. Uma chamada repetida de expurgo não reconta. Proteja separadamente backups conforme essa política. Se a agenda for automatizada após a publicação, mantenha simulação no registro e use o mesmo diretório isolado; nenhum timer de produção é ativado por este pacote.
+- O JSON de `kpis` usa `schemaVersion: 2` e `cohort: "utc_reservation_day_by_version_and_kind"`. Cada linha de `daily` inclui `day`, `version` e `kind` (`catalog` ou `executor`) com seus contadores. Cada linha de `byVersion` soma a janela por `version` e `kind`. O histórico v1 pertence ao catálogo, inclusive os agregados migrados.
+- No funil, divida entregas confirmadas, episódios de envio ambíguo (no máximo um por tentativa) e inícios por reservas. Divida relatos por inícios. No catálogo, `acceptedPerRun` divide aceites por reservas e `rejectedPerVerified` divide rejeições por verificações (`aceitos + rejeitados`). Reporte também falhas, bloqueios, reservas abertas e liberações sem decisão interna, falha ou bloqueio (`unresolved`). Para o executor, `acceptedPerRun`, `rejectedPerVerified` e `sampleReady` são `null` por não se aplicarem.
+- A taxa de atraso divide as tentativas que ultrapassaram pelo menos um prazo de etapa pelas reservas. Cada tentativa conta uma vez. Falta de evidência não equivale a janela travada. A coorte de tentativas abertas é provisória.
+- Use médias e número de amostras para confirmação da entrega e primeiro início (desde a reserva), execução (início → relato), verificação (relato → decisão) e ponta a ponta nas aceitas. Denominador zero retorna `null`.
+- Semanalmente, compare janelas completas equivalentes de sete dias com a mesma natureza de tarefa. Registre contagens, taxas, latências, versão e tipo. Use a primeira amostra como baseline. Para o catálogo, `sampleReady` exige pelo menos 20 reservas e nenhuma aberta na versão e na janela. Caso contrário, amplie para 28 dias e informe a amostra, sem declarar mudança. Como gatilho inicial para investigação use queda de 5 pontos percentuais no aceite, aumento de 5 pontos em ambiguidades ou atrasos, ou alta de 20% na latência ponta a ponta, sempre com as contagens.
+- Semanalmente, simule o expurgo, revise as contagens e aplique apenas sob a política aprovada. Detalhes de tentativas liberadas ficam 30 dias após a liberação e tentativas abertas ficam preservadas. Numa única transação o expurgo preserva os totais e somas por dia UTC de reserva, versão e tipo, sem IDs, e remove os detalhes. Totais e taxas da mesma janela permanecem iguais após a consolidação enquanto seus agregados estiverem na retenção de 180 dias. Em `retention`, `aggregateDays` conta as linhas agregadas que expiram. Uma chamada repetida de expurgo não reconta. Proteja os backups conforme essa política. Se a agenda for automatizada após a publicação, mantenha a simulação no registro e use o mesmo diretório isolado. Este pacote não ativa timer de produção.
 
 O piloto fica tecnicamente aceito depois de comprovar no LUISY real inicialização sem header custom, execução única no alvo, readback com evidência, retomada depois de reinício e rejeição de outra identidade ou ferramenta. A mesma identidade em outra janela pode chamar ferramentas de uma tentativa se conhecer seu ID; isso bloqueia qualquer alegação de autoria por janela. Não se oferece webhook nesta versão.

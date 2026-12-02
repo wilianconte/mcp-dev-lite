@@ -72,7 +72,7 @@ test('servidor integra auth, sessoes MCP, auditoria, proxy e OAuth PKCE', { time
   const auditPath = path.join(root, 'audit', 'audit.jsonl');
   const dataDir = path.join(root, 'data');
   await mkdir(path.dirname(auditPath), { mode: 0o700 });
-  const history = ['1.5.3', '1.5.4', '1.5.8'].map(version => JSON.stringify({
+  const history = ['1.5.3', '1.5.8', '1.5.10'].map(version => JSON.stringify({
     version, timestamp: new Date().toISOString(), event: 'mcp.tool_call', tool: 'read_file', args: {},
   }));
   await writeFile(auditPath + '.1', history.join('\n') + '\n', { mode: 0o600 });
@@ -106,7 +106,7 @@ test('servidor integra auth, sessoes MCP, auditoria, proxy e OAuth PKCE', { time
   try {
     const health = await waitForHealth(baseUrl, child);
     assert.equal(health.status, 'ok');
-    assert.equal(health.version, '1.5.10');
+    assert.equal(health.version, '1.5.11');
     assert.equal(health.tools, undefined, 'health nao deve enumerar ferramentas publicamente');
 
     const robots = await fetch(`${baseUrl}/robots.txt`, { redirect: 'manual' });
@@ -450,17 +450,19 @@ test('servidor integra auth, sessoes MCP, auditoria, proxy e OAuth PKCE', { time
     assert.match(logsHtml, /id="tab-btn-alerts"/);
     assert.match(logsHtml, /id="tab-panel-alerts"/);
     assert.match(logsHtml, /id="tab-btn-contexts"/);
-    // Execute the served renderer with real monitor snapshots and only its four DOM sinks stubbed.
+    // Execute the served renderer with real monitor snapshots and its DOM sinks stubbed.
     const renderScript = logsHtml.match(/  function contextStatusClass\(status\) \{[\s\S]+?\n  (?=el\('contexts-tbody'\)\.addEventListener)/)?.[0];
     assert.ok(renderScript, 'script de filtro e render do painel');
     const directMonitor = new McpMonitor(1);
     directMonitor.registerSession({ sessionId: 'direct', clientId: 'client', authType: 'oauth' });
     const pending = directMonitor.startToolCall({ sessionId: 'direct', contextId: 'modulo-fixture', tool: 'read_file', args: {} });
     const state = { contexts: new Map() };
-    const nodes = { 'filter-context-status': { value: 'executando' }, 'filter-context-search': { value: '' }, 'context-count-badge': {}, 'contexts-tbody': {} };
+    const nodes = { 'filter-context-status': { value: 'executando' }, 'filter-context-search': { value: '' }, 'context-count-badge': {}, 'context-coverage': {}, 'contexts-tbody': {} };
     const render = () => {
-      state.contexts = new Map(directMonitor.getContextSnapshots().map(row => [row.contextId, row]));
-      runInNewContext(`${renderScript}\nrenderContexts();`, { state, el: (id) => nodes[id], esc: String, fmtTime: () => '-' }, { timeout: 500 });
+      runInNewContext(`${renderScript}\napplyContextFrame(frame); renderContexts();`, {
+        state, frame: directMonitor.getSnapshot(), el: (id) => nodes[id], esc: String,
+        fmtTime: () => '-', fmtMmSs: String, performance,
+      }, { timeout: 500 });
     };
     render();
     assert.equal(state.contexts.get('modulo-fixture').status, 'executando');
@@ -485,10 +487,10 @@ test('servidor integra auth, sessoes MCP, auditoria, proxy e OAuth PKCE', { time
     assert.equal(kpisRes.status, 200);
     const kpiReport = await kpisRes.json();
     assert.equal(kpiReport.currentVersion, health.version);
-    assert.equal(kpiReport.windowKey, 'v1.5.10');
-    assert.equal(kpiReport.compareKey, 'v1.5.9');
-    assert.deepEqual(Object.keys(kpiReport.versionCounts), ['1.5.10', '1.5.9', '1.5.8']);
-    assert.equal(kpiReport.baseline.reliability.totalCalls, 0);
+    assert.equal(kpiReport.windowKey, 'v1.5.11');
+    assert.equal(kpiReport.compareKey, 'v1.5.10');
+    assert.deepEqual(Object.keys(kpiReport.versionCounts), ['1.5.11', '1.5.10', '1.5.9']);
+    assert.equal(kpiReport.baseline.reliability.totalCalls, 1);
     assert.doesNotMatch(logsHtml, /option value="v1\.5\.1"/);
     assert.equal(await readFile(auditPath + '.1', 'utf8'), history.slice(2).join('\n') + '\n');
     assert.ok(kpiReport.current.reliability.totalCalls >= 1);

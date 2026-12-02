@@ -159,13 +159,20 @@ Por fim, faça um handshake MCP autenticado conforme o exemplo do README.
 ## Logs e Painel em Tempo Real (`/logs`)
 
 O servidor disponibiliza uma interface web em `/logs`. Ao abrir a rota no navegador sem sessão, o servidor redireciona para `/logs/login`, onde o operador informa o mesmo valor de `MCP_AUTH_TOKEN`. A validação ocorre no servidor e a sessão é mantida por cookie `HttpOnly` de 24 horas, renovado enquanto o painel estiver aberto. O token não é armazenado no navegador. Também é possível autenticar chamadas técnicas com `Authorization: Bearer`. O cookie permite que o `EventSource` do painel mantenha o SSE sem expor o Bearer ao JavaScript. O painel possui cinco abas principais:
-- **Contextos**: agrupamento por identificador de chat, status (`executando`, `ativo`, `ocioso`, `encerrado` ou `sem_contexto`), última atividade, sessões, chamadas e erros;
+- **Contextos**: agrupamento por identificador de chat, estado da atividade das ferramentas, idade da última atividade, janela restante, tempo ocioso, sessões, chamadas e erros;
 - **Conexões**: sessões MCP ativas, cliente conectado, IP, contadores de chamadas/erros e atividade em andamento;
 - **Transações (Logs em Tempo Real)**: stream SSE (`/logs/stream`) e histórico (`/logs/api`) com filtros de busca, status, ferramenta, sessão e modal de detalhes completos da requisição/resposta.
 - **Alertas**: watchdog configurável de inatividade com alerta sonoro e histórico de incidentes;
 - **KPI's**: massa crítica, scorecards, comparação de versões e diagnóstico agregado em `/logs/kpis`.
 
 O botão **Sair** envia `POST /logs/logout`, invalida a sessão em memória e redireciona para a tela de login.
+
+### Notas do candidato MCP Dev Lite 1.5.11
+
+- Um contexto nomeado fica `executando` enquanto houver uma chamada admitida em voo. Após a última conclusão, inclusive com erro, fica `ativo` até 299.999 ms e `ocioso` a partir de 300.000 ms. Antes da primeira atividade, aparece como `sem_atividade`. Sessões, heartbeats, tráfego de protocolo e recusas antes do handler deixam o relógio do contexto como estava. O navegador atualiza os tempos localmente a partir do relógio recebido do servidor.
+- O monitor protege em memória até 1.024 IDs nomeados por cinco minutos desde sua última conclusão admitida, com uma janela independente do buffer de transações. As chamadas em voo continuam visíveis, inclusive quando a janela está cheia. Se a janela lotar, a aba informa o total de conclusões sem proteção desde o início do processo. As vagas voltam a ficar disponíveis no vencimento. A presença de uma linha depois da janela depende do diagnóstico ainda disponível nas sessões e no histórico de transações. A retomada após reinício usa o histórico já disponível. **Arquivar** fica fora desta entrega.
+- Nos KPIs, `callOutcomes` usa todas as chamadas concluídas registradas como denominador e separa falhas de ferramenta, recusas esperadas e chamadas atendidas. `commandResults` usa todas as chamadas a `start_command` e `run_command` e inclui uma categoria para chamadas sem resultado de processo. Em `polling`, falhas de consulta e recusas usam todos os polls. `jobResults` usa os polls atendidos, incluindo respostas sem resultado de processo identificável. Cada resposta de poll é uma observação e o mesmo job pode aparecer várias vezes. As chaves legadas continuam disponíveis com seus critérios originais.
+- O painel abre em 1.5.11 e usa 1.5.10 como baseline. Sem eventos da versão nova, seus contadores começam em zero. O histórico retido mantém a versão original de cada evento. Ao reiniciar a mesma versão, os eventos já registrados recompõem os contadores.
 
 Além disso, a aplicação escreve em stdout/stderr:
 

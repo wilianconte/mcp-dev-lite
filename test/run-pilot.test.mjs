@@ -94,7 +94,7 @@ test('lista incompleta é rejeitada e expurgo preserva série agregada sem recon
   setNow(base + 31 * DAY);
   const before = db.kpis('2026-10-01', '2026-10-02');
   assert.equal(before[0].day, '2026-10-01');
-  assert.equal(before[0].version, '1.5.10');
+  assert.equal(before[0].version, '1.5.11');
   assert.equal(before[0].runs, 1);
   assert.equal(before[0].rejected, 1);
   assert.equal(db.retention(false).rawRuns, 1);
@@ -153,7 +153,7 @@ test('contexto vinculado mantém totais de chamada avulsa após expulsão do his
   assert.deepEqual([rows.get('sem_contexto').totalCalls, rows.get('sem_contexto').errorCount], [1, 0]);
 });
 
-test('retenção por sessão tem limite e mantém telemetria recente acima dele', () => {
+test('janela protege telemetria acima do limite de diagnóstico por sessão', () => {
   const monitor = new McpMonitor(1);
   monitor.registerSession({ sessionId: 'direct', clientId: 'oauth', authType: 'oauth' });
   for (let index = 0; index < 65; index += 1) {
@@ -164,7 +164,10 @@ test('retenção por sessão tem limite e mantém telemetria recente acima dele'
   assert.equal(rows().get('ctx-64')?.totalCalls, 1);
   monitor.finishToolCall(monitor.startToolCall({ sessionId: 'direct', tool: 'read_file', args: {} }), {});
   assert.equal(rows().get('ctx-63')?.totalCalls, 1);
-  assert.equal(rows().has('ctx-64'), false);
+  assert.equal(rows().get('ctx-64')?.totalCalls, 1);
+  const expired = monitor.getContextSnapshots(Date.now() + 300_000);
+  assert.ok(expired.some(row => row.contextId === 'ctx-63'));
+  assert.ok(!expired.some(row => row.contextId === 'ctx-64'));
   assert.equal(rows().get('sem_contexto')?.totalCalls, 1);
 });
 
@@ -180,8 +183,8 @@ test('atividade do transporte não substitui a última ferramenta do contexto', 
   finish('bound', 'read_files', undefined, 2, 'fixture-only');
   const row = () => monitor.getContextSnapshots().find(item => item.contextId === 'module-a');
   const last = () => [row().lastTool, row().lastOutcome];
-  const touched = monitor.touchSession('bound');
-  assert.equal(row().lastActivityMs, touched.lastActivityMs);
+  monitor.touchSession('bound');
+  assert.equal(row().lastActivityMs, 2);
   assert.deepEqual(last(), ['read_files', 'error']);
   finish('direct', 'search_code', 'other', 3, undefined);
   finish('direct', 'git_overview', 'other', 4, undefined);

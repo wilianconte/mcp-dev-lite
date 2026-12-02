@@ -149,9 +149,10 @@ function buildServer(context: AuditRequestContext = {}): McpServer {
       // Não duplicar nomes de módulos, recibos nem texto do ChatGPT no log.
       const meta = { tool, args: { run_id: runId }, clientId: context.clientId, contextId: context.contextId,
         sessionId: extra.sessionId, requestId: extra.requestId, remoteIp: context.remoteIp, startedAtMs: Date.now() };
-      const txId = monitor.startToolCall(meta);
+      const waitingForGeneralCalls = Boolean(context.clientId && (generalInFlight.get(context.clientId) ?? 0) > 0);
+      const txId = monitor.startToolCall({ ...meta, admitted: !waitingForGeneralCalls });
       try {
-        if (context.clientId && (generalInFlight.get(context.clientId) ?? 0) > 0) throw new pilotModule.RunPilotError("RUN_WAITING_FOR_GENERAL_CALLS");
+        if (waitingForGeneralCalls) throw new pilotModule.RunPilotError("RUN_WAITING_FOR_GENERAL_CALLS");
         const content = handle();
         const auditResult = { content: [{ type: "text" as const, text: "Operação registrada no piloto." }] };
         monitor.finishToolCall(txId, { result: auditResult });
@@ -212,7 +213,7 @@ function buildServer(context: AuditRequestContext = {}): McpServer {
           remoteIp: context.remoteIp,
           startedAtMs,
         };
-        const txId = monitor.startToolCall(auditBase);
+        const txId = monitor.startToolCall({ ...auditBase, admitted: !error });
         const trackedClient = sharedPilot && context.authType === "oauth" ? resolvedClientId : undefined;
         let admitted = false;
         try {

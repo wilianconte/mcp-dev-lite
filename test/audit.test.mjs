@@ -163,27 +163,31 @@ test('a janela da nova versao comeca zerada e restaura somente suas chamadas dep
   const file = path.join(root, 'audit.jsonl');
   const entry = (version, duration_ms) => JSON.stringify({ version, tool: 'read_file', duration_ms, args: {} }) + '\n';
   try {
-    await writeFile(file + '.1', entry('1.5.9', 300));
-    await writeFile(file, entry('1.5.9', 400));
+    await writeFile(file + '.1', entry('1.5.10', 300));
+    await writeFile(file, entry('1.5.10', 400));
     const fresh = new McpMonitor(1);
     fresh.getSnapshot(); // A interface pode abrir antes de o historico carregar.
     await fresh.hydrateFromAuditFile(file);
     const snapshot = fresh.getSnapshot();
-    assert.equal(snapshot.kpis.windowKey, 'v1.5.10');
-    assert.equal(snapshot.kpis.compareKey, 'v1.5.9');
+    assert.equal(snapshot.kpis.windowKey, 'v1.5.11');
+    assert.equal(snapshot.kpis.compareKey, 'v1.5.10');
     assert.equal(snapshot.kpis.current.reliability.totalCalls, 0);
+    assert.deepEqual(snapshot.kpis.current.callOutcomes, { calls: 0, toolFailures: 0, expectedRefusals: 0, handled: 0 });
+    assert.equal(snapshot.kpis.current.commandResults.calls, 0);
+    assert.equal(snapshot.kpis.current.polling.jobResults.calls, 0);
     assert.equal(snapshot.kpis.baseline.reliability.totalCalls, 2);
+    assert.equal(snapshot.kpis.baseline.callOutcomes.handled, 2);
     assert.equal(snapshot.stats.totalToolCalls, 0);
     assert.equal(snapshot.stats.avgDurationMs, 0);
     assert.equal(snapshot.history.hydratedAuditEntries, 2);
 
-    await writeFile(file, entry('1.5.9', 400) + entry('1.5.10', 4) + entry('1.5.10', 8));
+    await writeFile(file, entry('1.5.10', 400) + entry('1.5.11', 4) + entry('1.5.11', 8));
     const restarted = new McpMonitor(1);
     await restarted.hydrateFromAuditFile(file);
     const restored = restarted.getSnapshot();
     assert.equal(restored.stats.totalToolCalls, 2);
     assert.equal(restored.stats.avgDurationMs, 6);
-    assert.equal(restored.kpis.versionCounts['1.5.9'], 2);
+    assert.equal(restored.kpis.versionCounts['1.5.10'], 2);
     assert.equal(restored.kpis.current.reliability.totalCalls, 2);
     assert.equal(restarted.getKpiReport('all', 'none').current.reliability.totalCalls, 4);
   } finally {

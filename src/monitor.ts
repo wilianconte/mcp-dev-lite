@@ -3960,7 +3960,7 @@ function renderLogsDashboardHtml(): string {
         mainVal: c.polling.longWaitPollPct.toFixed(1) + '%',
         delta: b ? renderDeltaBadge(c.polling.longWaitPollPct, b.polling.longWaitPollPct, ' p.p.', true) : '',
         rows: [
-          ['Paginacao incremental (offset > 0)', c.polling.incrementalOffsetPct + '% (' + c.polling.incrementalOffsetPolls + ' calls)'],
+          ['Paginacao incremental (offset positivo de stdout ou stderr)', c.polling.incrementalOffsetPct + '% (' + c.polling.incrementalOffsetPolls + ' calls)'],
           ['Falhas de consulta / polls', fraction(c.polling.lookupFailures, c.polling.pollCommandCalls)],
           ['Recusas esperadas / polls', fraction(c.polling.expectedRefusals, c.polling.pollCommandCalls)],
           ['Consultas atendidas / polls', fraction(c.polling.jobResults.calls, c.polling.pollCommandCalls)],

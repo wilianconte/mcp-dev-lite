@@ -2609,7 +2609,7 @@ export const tools: ToolDef[] = [
       "Executa um comando de shell curto (<30s) na VM (bash), como git diff detalhado, gh pr view ou scripts rapidos. " +
       "IMPORTANTE: (1) Para buscar texto/regex em arquivos, use SEMPRE search_code; para localizar arquivos por nome/glob, use SEMPRE find_files. " +
       "(2) Para ler arquivos, prefira read_file (1 arquivo) ou read_files (2 a 20 arquivos) em vez de cat/head/tail/sed. " +
-      "(3) Para comandos demorados (>30s como builds, testes, deploys, npm install, gh run watch, pipelines encadeados com && ou invocacao de subagentes CLI como agy), use SEMPRE start_command + poll_command para evitar timeouts. " +
+      "(3) Para comandos demorados (>30s como builds, testes, deploys, npm install, gh run watch, pipelines encadeados com && ou invocacao de subagentes CLI como agy), use start_command e consulte o status com poll_command so enquanto estiver running. " +
       `Saidas acima de ${MAX_PREVIEW_CHARS} caracteres sao preservadas como artefato temporario e podem ser lidas integralmente com read_command_output.`,
     schema: {
       command: z.string().describe("Comando de shell completo a executar, ex: 'gh pr list'."),
@@ -2723,7 +2723,8 @@ export const tools: ToolDef[] = [
     description:
       "Inicia um comando de shell (bash) em background com job_id e aguarda opcionalmente wait_ms (padrao 10000ms, max 120000ms). " +
       "Use SEMPRE para builds, deploys, suites de teste (Playwright, Vitest), gh run watch (prefira 'gh run watch <id> --interval 15'), pipelines encadeados (lint && build && test) ou invocacao de subagentes CLI (agy) sem travar a chamada HTTP. " +
-      "Se retornar status: running, chame poll_command passando job_id, offset=next_offset e wait_ms=60000..180000 para acompanhar apenas a saida nova sem polling excessivo.",
+      "Consulte o status com poll_command so enquanto o ultimo status for running. Passe o job_id retornado, offset=next_offset e stderr_offset=next_stderr_offset quando presente, usando os cursores da resposta anterior. " +
+      "No poll_command, use wait_ms=60000..180000 (120000..180000 para agy, vitest, playwright, gh run watch e builds longos). Um status terminal de start_command ou poll_command encerra as consultas de status. Voce ainda pode recuperar a saida depois, se necessario.",
     schema: {
       command: z.string().describe("Comando de shell completo a executar em background."),
       cwd: z.string().optional().describe("Diretorio de trabalho para o comando. Padrao: diretorio home."),
@@ -2795,7 +2796,8 @@ export const tools: ToolDef[] = [
     description:
       "Consulta o status e a saida incremental (stdout/stderr) de um job iniciado por start_command, " +
       "aguardando ate wait_ms pela conclusao (padrao 60000ms, max 180000ms), ou encerra todo o grupo de processos se kill=true. " +
-      "BOAS PRATICAS: passe sempre offset com o valor de next_offset retornado na chamada anterior (o stderr tambem sera fatiado incrementalmente de forma automatica) e use wait_ms entre 60000 e 180000 para jobs longos (retorna imediatamente assim que o job concluir).",
+      "Consulte o status so enquanto o ultimo status for running. Passe o job_id retornado por start_command, offset=next_offset e stderr_offset=next_stderr_offset quando presente, usando os cursores da resposta anterior. " +
+      "No poll_command, use wait_ms=60000..180000 (120000..180000 para agy, vitest, playwright, gh run watch e builds longos). Um status terminal de start_command ou poll_command encerra as consultas de status. Voce ainda pode recuperar a saida depois, se necessario.",
     schema: {
       job_id: z
         .string()
@@ -2813,13 +2815,13 @@ export const tools: ToolDef[] = [
         .int()
         .nonnegative()
         .optional()
-        .describe("Offset em caracteres do stdout. Passe SEMPRE o next_offset retornado no poll anterior para receber apenas saida nova (stdout e stderr). Padrao: 0."),
+        .describe("Offset em caracteres do stdout. Para leitura incremental, passe next_offset da resposta anterior de start_command ou poll_command. Padrao: 0."),
       stderr_offset: z
         .number()
         .int()
         .nonnegative()
         .optional()
-        .describe("Offset explicito em caracteres do stderr (opcional; se omitido, acompanha automaticamente o avanco de offset)."),
+        .describe("Offset em caracteres do stderr. Para leitura incremental, passe next_stderr_offset da resposta anterior quando presente. Se omitido, o servidor infere o cursor a partir de offset."),
       kill: z
         .boolean()
         .optional()
@@ -2961,7 +2963,8 @@ export const tools: ToolDef[] = [
     title: "Ler multiplos arquivos em lote",
     description:
       "Le multiplos arquivos (ate 20 arquivos ou multiplas faixas offset/limit do mesmo arquivo) em paralelo em uma unica chamada. " +
-      "Para trechos conhecidos, informe offset/limit. Em lotes grandes cada secao tem uma previa. Continue no artifact_id usando read_command_output com o offset/limit indicado na secao.",
+      "Para trechos conhecidos, informe offset/limit. Em lotes grandes cada secao tem uma previa. Continue no artifact_id usando read_command_output com o offset/limit indicado na secao. " +
+      "Use as secoes validas e recupere apenas o item com falha. O sucesso da chamada nao garante o sucesso de cada item.",
     schema: {
       files: z
         .array(
@@ -3562,8 +3565,8 @@ export const tools: ToolDef[] = [
     title: "Editar multiplos trechos de um arquivo",
     description:
       "Aplica multiplas substituicoes exatas (old_string -> new_string) em sequencia no mesmo arquivo de forma atomica " +
-      "(uma unica leitura e gravacao). Se qualquer substituicao falhar, o arquivo nao e modificado. " +
-      "Agrupe alteracoes conhecidas do mesmo arquivo com contexto unico em cada bloco. Se falhar, releia o trecho indicado, ajuste o bloco e reenvie o lote inteiro.",
+      "(uma unica leitura e gravacao). Agrupe alteracoes conhecidas do mesmo arquivo com contexto unico em cada bloco. " +
+      "Se o lote falhar, nenhuma alteracao foi gravada. Corrija os blocos com falha usando as dicas retornadas se forem suficientes. Caso contrario, releia apenas as linhas afetadas. Reenvie o lote completo corrigido, incluindo os blocos validados.",
     schema: {
       path: z.string().describe("Caminho do arquivo a editar."),
       edits: z
@@ -3709,10 +3712,10 @@ export const tools: ToolDef[] = [
         const passedLabels = passedEditNumbers.map((n) => `#${n}`).join(", ");
         const batchSummary =
           passedEditNumbers.length > 0
-            ? `\n\n[Resumo do lote: edicoes ${passedLabels} validadas OK — corrija apenas a(s) edicao(oes) com falha acima]`
+            ? `\n\n[Resumo do lote: edicoes ${passedLabels} validadas OK]`
             : "";
         const failedLabels = edits.flatMap((_, i) => passedEditNumbers.includes(i + 1) ? [] : [`#${i + 1}`]);
-        const instructions = "Corrija os trechos indicados e reenvie o lote completo, incluindo os blocos validados.";
+        const instructions = "Nenhuma alteracao foi gravada. Corrija os blocos com falha usando as dicas retornadas se forem suficientes. Caso contrario, releia apenas as linhas afetadas. Reenvie o lote completo corrigido, incluindo os blocos validados.";
         throw new Error(`Blocos com falha: ${failedLabels.join(", ")}. ${instructions}\n\n${failures.join("\n\n")}${batchSummary}`);
       }
 

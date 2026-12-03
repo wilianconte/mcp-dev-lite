@@ -4,6 +4,7 @@ import { readFileSync, readSync } from "node:fs";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { loadPlanSnapshot, MAX_CATALOG_BYTES, openRunStore, privateRunDirectory, readCatalogBytes, releaseReasonSchema, RunPilotError, snapshotFromCatalogBytes, type RunStore } from "./run-pilot.js";
+import { taskEfficiency } from "./task-efficiency.js";
 
 const help = `Controle local do piloto LUISY (MCP_RUN_PILOT_DATA_DIR obrigatório)
   snapshot             (lê o catálogo fixo, sem abrir o banco)
@@ -17,6 +18,7 @@ const help = `Controle local do piloto LUISY (MCP_RUN_PILOT_DATA_DIR obrigatóri
   verify RUN_ID | wait RUN_ID [janela_segundos:300]
   release RUN_ID chat_idle_confirmed|operator_reconciled|cancelled
   kpis DE_UTC ATÉ_UTC    (AAAA-MM-DD, fim exclusivo)
+  task-kpis DE_UTC ATÉ_UTC (AAAA-MM-DD, fim exclusivo, até 30 dias)
   retention [--apply]   (sem opção é simulação)
 wait: 0 aceito, 3 pendente/indeterminado, 4 resultado rejeitado/bloqueado/falhou, 5 relato do executor recebido para revisão; não libera a reserva.`;
 
@@ -108,6 +110,11 @@ async function main(args: string[]) {
   if (args.length === 1 && args[0] === "export-catalog") { process.stdout.write(readCatalogBytes()); return 0; }
   if (args[0] === "new-request" && args.length <= 2) {
     print({ runId: randomUUID(), deadlineUtc: new Date(Date.now() + boundedSeconds(args[1], 600, 86_400) * 1000).toISOString() });
+    return 0;
+  }
+  if (args[0] === "task-kpis") {
+    if (args.length !== 3) return bad();
+    print(taskEfficiency(args[1], args[2]));
     return 0;
   }
   const dir = privateRunDirectory(process.env.MCP_RUN_PILOT_DATA_DIR ?? "");

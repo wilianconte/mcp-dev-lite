@@ -109,7 +109,8 @@ test('instância isolada do piloto aceita OAuth sem header custom, mas não ferr
   const store = openRunStore(path.join(dir, 'runs.sqlite'));
   t.after(() => store.close());
   const id = randomUUID();
-  store.reserve({ runId: id, taskId: 'listar', bindingId: 'cccc-epoch-1', chatUrl: 'https://chatgpt.com/g/g-p-0123456789abcdef0123456789abcdef-fixture/c/01234567-abcd-4123-a123-0123456789ab', writer: writer.clientId,
+  const logicalTask = `task:${randomUUID()}`;
+  store.reserve({ runId: id, taskId: logicalTask, bindingId: 'cccc-epoch-1', chatUrl: 'https://chatgpt.com/g/g-p-0123456789abcdef0123456789abcdef-fixture/c/01234567-abcd-4123-a123-0123456789ab', writer: writer.clientId,
     deadlineMs: Date.now() + 60_000 }, () => ({ sha256: 'a'.repeat(64), modules: ['catalog-private-synthetic-name'] }));
   const call = (name, args, identity = writer, session = initA.session) => post(base, identity.token, 'tools/call', { name, arguments: args }, session);
   for (const name of ['write_file', 'run_command', 'verify_run', 'get_run']) {
@@ -160,7 +161,15 @@ test('instância isolada do piloto aceita OAuth sem header custom, mas não ferr
   assert.equal(report.byVersion[0].kind, 'catalog');
   assert.equal(report.byVersion[0].rates.acceptedPerRun, 1);
   assert.equal(report.byVersion[0].sampleReady, false);
+  const measured = cli('task-kpis', today, tomorrow);
+  const [cohort] = measured.byVersion;
+  assert.equal(measured.auditStatus, 'available');
+  assert.deepEqual(cohort.acceptanceCoverage, { n: 1, N: 1 });
+  assert.equal(cohort.effort.observedCallsPerAcceptedTask, 5, 'inclui retry real, exclui outra identidade e run desconhecido');
+  assert.equal(cohort.provisional, true, 'o aceite final não fecha a janela de esforço de uma reserva ainda aberta');
+  assert.ok(!JSON.stringify(measured).includes(logicalTask));
   cli('release', id, 'operator_reconciled');
+  assert.equal(cli('task-kpis', today, tomorrow).byVersion[0].provisional, false);
   const nextId = randomUUID();
   const deadline = new Date(Date.now() + 60_000).toISOString();
   const reserveArgs = ['reserve', nextId, 'outra-tentativa', 'cccc-epoch-2', store.status(id).chatUrl, writer.clientId, deadline, '--catalog-stdin'];

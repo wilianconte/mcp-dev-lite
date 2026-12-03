@@ -174,6 +174,11 @@ O botão **Sair** envia `POST /logs/logout`, invalida a sessão em memória e re
 - Nos KPIs, `callOutcomes` usa todas as chamadas concluídas registradas como denominador e separa falhas de ferramenta, recusas esperadas e chamadas atendidas. `commandResults` usa todas as chamadas a `start_command` e `run_command` e inclui uma categoria para chamadas sem resultado de processo. Em `polling`, falhas de consulta e recusas usam todos os polls. `jobResults` usa os polls atendidos, incluindo respostas sem resultado de processo identificável. Cada resposta de poll é uma observação e o mesmo job pode aparecer várias vezes. As chaves legadas continuam disponíveis com seus critérios originais.
 - O painel abre em 1.5.11 e usa 1.5.10 como baseline. Sem eventos da versão nova, seus contadores começam em zero. O histórico retido mantém a versão original de cada evento. Ao reiniciar a mesma versão, os eventos já registrados recompõem os contadores.
 
+### MCP Dev Lite 1.5.12
+
+- O painel abre em 1.5.12, com 1.5.11 como baseline. Os KPIs operacionais mantêm suas fórmulas.
+- `task-kpis` é um relatório local somente leitura para tarefas do piloto de catálogo com identificação explícita. Não muda o painel nem os KPIs legados por reserva. Consulte `docs/PILOTO-LUISY.md` para os limites do relatório.
+
 Além disso, a aplicação escreve em stdout/stderr:
 
 - inicialização e lista de ferramentas;

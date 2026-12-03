@@ -2450,7 +2450,7 @@ function renderLogsDashboardHtml(): string {
   <nav class="tabs-bar" role="tablist" aria-label="Secoes de monitoramento">
     <div class="tabs-nav">
       <button id="tab-btn-transactions" class="tab-btn active" type="button" role="tab" aria-selected="true" aria-controls="tab-panel-transactions" data-tab="transactions">
-        <span>Transacoes em Tempo Real</span>
+        <span>Execucoes</span>
         <span id="tx-count-badge" class="badge neutral">0</span>
       </button>
       <button id="tab-btn-contexts" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="tab-panel-contexts" data-tab="contexts">

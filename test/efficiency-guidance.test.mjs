@@ -197,7 +197,13 @@ test('HTTP: initialize e tools/list autenticados e rotulo do painel em loopback'
     }
     const panel = await fetch(`${base}/logs`, { headers, redirect: 'error' });
     assert.equal(panel.status, 200);
-    assert.ok((await panel.text()).includes(offsetLabel));
+    const html = await panel.text();
+    assert.ok(html.includes(offsetLabel));
+    const tab = html.match(/<button id="tab-btn-transactions"[^>]*>([\s\S]*?)<\/button>/);
+    assert.ok(tab, 'a mesma aba de transacoes continua no painel');
+    assert.equal(tab[1].match(/<span>([^<]*)<\/span>/)?.[1], 'Execucoes');
+    assert.match(tab[0], /aria-controls="tab-panel-transactions"/);
+    assert.match(tab[1], /id="tx-count-badge"/);
   } finally {
     await client.close();
   }

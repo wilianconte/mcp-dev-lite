@@ -5,7 +5,7 @@ Este documento é o runbook do `mcp-dev-agent`.
 ## Pré-requisitos
 
 - Linux/WSL/VM com `/bin/bash`;
-- Node.js 20 ou superior no modo normal; Node.js 22.13+ no piloto LUISY (`node:sqlite`);
+- Node.js 20 ou superior no modo normal; Node.js 22.13+ no piloto de execução (`node:sqlite`);
 - npm;
 - acesso às ferramentas que o agente deverá usar (`git`, `gh`, `npx`, compiladores etc.);
 - HTTPS público quando o cliente MCP estiver fora da VM.
@@ -30,7 +30,7 @@ Este documento é o runbook do `mcp-dev-agent`.
 | `MCP_LOG_PROTOCOL_EVENTS` | Não | `false` | Quando `true`, inclui handshakes de protocolo (`mcp.initialize`, `mcp.sse_open`, `mcp.tools_list`) na lista de transações em `/logs`. |
 | `MCP_REQUIRE_CONTEXT_ID` | Não | `false` | No modo normal, exigir ID de contexto no `initialize` somente depois de validar o cliente. |
 | `MCP_RUN_PILOT_SHARED` | Não | `false` | Quando ativo com diretório privado, publica as três ferramentas para OAuth no mesmo `/mcp`. |
-| `MCP_RUN_PILOT_DATA_DIR` | Só no piloto | — | Ativa o modo isolado; ver [PILOTO-LUISY.md](./PILOTO-LUISY.md). |
+| `MCP_RUN_PILOT_DATA_DIR` | Só no piloto | — | Ativa o modo isolado; ver [PILOTO-EXECUCAO.md](./PILOTO-EXECUCAO.md). |
 | `MCP_DATA_DIR` | Não | `./data` relativo ao projeto | Diretório base privado para estado OAuth, auditoria e outros estados locais. |
 | `MCP_JOB_STORE_DIR` | Não | `/tmp/mcp-dev-agent-jobs` | Diretório privado para snapshots de jobs em segundo plano. |
 | `MCP_COMMAND_ENV_MODE` | Não | `full` | `full` preserva o ambiente do processo. `sanitized` remove variáveis com nomes de token, senha, segredo, chave, credencial, cookie ou autenticação. |

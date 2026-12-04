@@ -1,6 +1,6 @@
 # mcp-dev-agent
 
-Servidor **MCP (Model Context Protocol)** via **Streamable HTTP** que dá a um agente de IA capacidades de desenvolvimento na VM: executar comandos, editar/mover/listar arquivos, usar `node`, `npm`, `gh`, `git` e transportar screenshots como conteúdo visual MCP nativo. **O agente decide quais comandos rodar.**
+Servidor **MCP (Model Context Protocol)** via **Streamable HTTP** que dá a um agente de IA capacidades de desenvolvimento na VM: executar comandos, editar/mover/listar arquivos, usar `node`, `npm`, `gh`, `git` e transportar screenshots como conteúdo visual MCP nativo. **O agente decide quais comandos rodar.** O servidor é agnóstico em relação ao cliente e ao nome da integração: cada consumidor configura sua própria conexão MCP.
 
 ## Documentação
 
@@ -9,6 +9,7 @@ A documentação completa está organizada em [`docs/README.md`](docs/README.md)
 - [`docs/ARQUITETURA.md`](docs/ARQUITETURA.md) — componentes, autenticação, sessões, cache zero-stale, persistência e fluxos.
 - [`docs/FERRAMENTAS.md`](docs/FERRAMENTAS.md) — contrato das 18 ferramentas MCP, matriz de decisão e padrões de uso.
 - [`docs/OPERACAO.md`](docs/OPERACAO.md) — operação da unidade Lite, retenção e registro da publicação 1.5.4.
+- [`docs/PILOTO-EXECUCAO.md`](docs/PILOTO-EXECUCAO.md) — piloto restrito de execução, comprovação e métricas.
 - [`docs/SEGURANCA.md`](docs/SEGURANCA.md) — fronteiras de confiança, riscos e hardening.
 - [`docs/DESENVOLVIMENTO.md`](docs/DESENVOLVIMENTO.md) — estrutura do código, testes e workflow de alteração.
 - [`docs/AVALIACAO-TECNICA.md`](docs/AVALIACAO-TECNICA.md) — avaliação técnica da versão 1.5.1 e prioridades identificadas naquela revisão.

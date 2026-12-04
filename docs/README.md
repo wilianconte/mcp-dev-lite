@@ -1,6 +1,6 @@
 # Documentação do mcp-dev-agent
 
-Este diretório concentra a documentação técnica e operacional do `mcp-dev-agent`.
+Este diretório concentra a documentação técnica e operacional do `mcp-dev-agent`. O produto é agnóstico em relação ao cliente, agente e contexto de utilização. Nomes de integrações e identificadores de contexto são definidos pelos consumidores; a documentação genérica usa termos neutros, e exemplos específicos são identificados como exemplos.
 
 ## Por onde começar
 
@@ -10,7 +10,7 @@ Este diretório concentra a documentação técnica e operacional do `mcp-dev-ag
 | [`ARQUITETURA.md`](./ARQUITETURA.md) | Entender componentes, autenticação, sessões, persistência e fluxo das chamadas. |
 | [`FERRAMENTAS.md`](./FERRAMENTAS.md) | Consultar o contrato, matriz de decisão e boas práticas das 18 ferramentas MCP. |
 | [`OPERACAO.md`](./OPERACAO.md) | Subir, validar, diagnosticar e manter o serviço. |
-| [`PILOTO-LUISY.md`](./PILOTO-LUISY.md) | Executar o piloto restrito e medir, acompanhar e expurgar tentativas. |
+| [`PILOTO-EXECUCAO.md`](./PILOTO-EXECUCAO.md) | Executar o piloto restrito e medir, acompanhar e expurgar tentativas. |
 | [`SEGURANCA.md`](./SEGURANCA.md) | Entender o modelo de ameaça, controles existentes e riscos aceitos. |
 | [`DESENVOLVIMENTO.md`](./DESENVOLVIMENTO.md) | Alterar o código, adicionar ferramentas e executar validações. |
 | [`DEPLOY-CLOUDFLARE.md`](./DEPLOY-CLOUDFLARE.md) | Publicar com HTTPS usando Cloudflare Tunnel. |

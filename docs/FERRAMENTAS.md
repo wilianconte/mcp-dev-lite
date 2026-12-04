@@ -1,6 +1,6 @@
 # Ferramentas MCP e Guia de Orientação de Uso
 
-O catálogo normal na versão `1.5.7` expõe **18 ferramentas**. O catálogo é definido em `src/tools.ts`, registrado dinamicamente em `src/server.ts`; as instruções são enviadas no `initialize`. Contexto é opcional por padrão. O [piloto LUISY](./PILOTO-LUISY.md) pode acrescentar três ferramentas ao catálogo OAuth do mesmo endpoint ou operar em instância isolada.
+O catálogo normal na versão `1.5.7` expõe **18 ferramentas**. O catálogo é definido em `src/tools.ts`, registrado dinamicamente em `src/server.ts`; as instruções são enviadas no `initialize`. Contexto é opcional por padrão. O [piloto de execução](./PILOTO-EXECUCAO.md) pode acrescentar três ferramentas ao catálogo OAuth do mesmo endpoint ou operar em instância isolada.
 
 ## Visão geral
 

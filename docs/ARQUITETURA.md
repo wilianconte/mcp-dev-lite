@@ -4,6 +4,8 @@
 
 O `mcp-dev-agent` é um servidor MCP executado dentro de uma VM de desenvolvimento. Ele permite que um cliente MCP autorizado execute comandos, manipule arquivos e leia artefatos visuais diretamente nessa VM.
 
+O servidor é agnóstico em relação ao nome do conector e à integração que o consome. Cada consumidor define sua identidade de apresentação e, quando suportado, seu identificador de contexto. Esse identificador não substitui a autenticação OAuth nem constitui autorização por tarefa. Fluxos e políticas específicos de uma integração devem ser tratados fora do núcleo genérico; exemplos não impõem um cliente obrigatório.
+
 A aplicação privilegia autonomia do agente. Não existe sandbox de comandos nem restrição de diretórios no código atual; os limites efetivos são as permissões do usuário do sistema operacional que executa o processo.
 
 ## Componentes

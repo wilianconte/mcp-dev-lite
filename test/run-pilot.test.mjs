@@ -94,7 +94,7 @@ test('lista incompleta é rejeitada e expurgo preserva série agregada sem recon
   setNow(base + 31 * DAY);
   const before = db.kpis('2026-10-01', '2026-10-02');
   assert.equal(before[0].day, '2026-10-01');
-  assert.equal(before[0].version, '1.5.12');
+  assert.equal(before[0].version, '1.5.15');
   assert.equal(before[0].runs, 1);
   assert.equal(before[0].rejected, 1);
   assert.equal(db.retention(false).rawRuns, 1);
@@ -165,9 +165,12 @@ test('janela protege telemetria acima do limite de diagnóstico por sessão', ()
   monitor.finishToolCall(monitor.startToolCall({ sessionId: 'direct', tool: 'read_file', args: {} }), {});
   assert.equal(rows().get('ctx-63')?.totalCalls, 1);
   assert.equal(rows().get('ctx-64')?.totalCalls, 1);
-  const expired = monitor.getContextSnapshots(Date.now() + 300_000);
-  assert.ok(expired.some(row => row.contextId === 'ctx-63'));
-  assert.ok(!expired.some(row => row.contextId === 'ctx-64'));
+  const expired = new Map(monitor.getContextSnapshots(Date.now() + 300_000).map(row => [row.contextId, row]));
+  assert.equal(expired.get('ctx-63')?.status, 'ocioso');
+  // Mesmo sem vaga no diagnóstico por sessão, o histórico preserva a execução como ociosa.
+  assert.equal(expired.get('ctx-64')?.status, 'ocioso');
+  assert.equal(expired.get('ctx-64')?.totalCalls, 1);
+  assert.equal(monitor.getContextExecutions('ctx-64').completed.length, 1);
   assert.equal(rows().get('sem_contexto')?.totalCalls, 1);
 });
 

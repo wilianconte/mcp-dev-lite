@@ -23,6 +23,8 @@ const DEFAULT_COMMAND_MAX_BUFFER_BYTES = 50 * 1024 * 1024;
 const MAX_STORED_JOBS = 500;
 const JOB_RETENTION_MS = 12 * 60 * 60 * 1000;
 const EXIT_PIPE_DRAIN_GRACE_MS = 250;
+export const POLL_COMMAND_DEFAULT_WAIT_MS = 60_000;
+export const POLL_COMMAND_MAX_WAIT_MS = 180_000;
 const JOBS_STORE_DIR = path.resolve(
   process.env.MCP_JOB_STORE_DIR?.trim() || path.join(os.tmpdir(), "mcp-dev-agent-jobs"),
 );
@@ -2807,7 +2809,7 @@ export const tools: ToolDef[] = [
         .number()
         .int()
         .min(0)
-        .max(180_000)
+        .max(POLL_COMMAND_MAX_WAIT_MS)
         .optional()
         .describe("Tempo maximo de espera por conclusao nesta chamada em ms (max 180000 / 3 min). Padrao: 60000 (1 min)."),
       offset: z
@@ -2845,7 +2847,7 @@ export const tools: ToolDef[] = [
           killProcessGroup(job.pid, "SIGTERM");
         }
       } else {
-        const waitMs = (args.wait_ms as number | undefined) ?? 60_000;
+        const waitMs = (args.wait_ms as number | undefined) ?? POLL_COMMAND_DEFAULT_WAIT_MS;
         await waitForJob(job, waitMs);
         job.polledByClient = true;
       }

@@ -56,9 +56,11 @@ test('1024 conclusões protegidas, chamadas em voo e recuperação após overflo
 
   monitor.finishToolCall(ids[1024], { finishedAtMs: at + 299_999 });
   monitor.recordEvent({ category: 'mcp', event: 'fixture' });
-  assert.equal(monitor.getSnapshot().contextCoverage.unprotectedCompletions, 1);
-  assert.equal(monitor.getContextSnapshots(at + 299_999).length, 1025); // 1024 protegidos + sem_contexto
-  assert.equal(context(monitor, 'ctx-1024', at + 299_999), undefined);
+  assert.deepEqual(monitor.getSnapshot().contextCoverage, { unprotectedCompletions: 1, historyPartial: true });
+  // A conclusão fora da proteção de cinco minutos agora pode ter linha própria pelo histórico.
+  assert.equal(monitor.getContextSnapshots(at + 299_999).length, 1026); // 1024 protegidos + histórico do excedente + sem_contexto
+  assert.equal(context(monitor, 'ctx-1024', at + 299_999).status, 'ativo');
+  assert.deepEqual(monitor.getContextExecutions('ctx-0').completed, [], 'a capacidade do histórico não elimina a janela ativa');
   assert.equal(context(monitor, 'ctx-0', at + 299_999).status, 'ativo');
   assert.equal(context(monitor, 'ctx-0', at + 300_000), undefined);
 

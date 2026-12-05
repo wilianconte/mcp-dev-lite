@@ -167,6 +167,8 @@ O servidor disponibiliza uma interface web em `/logs`. Ao abrir a rota no navega
 
 O botão **Sair** envia `POST /logs/logout`, invalida a sessão em memória e redireciona para a tela de login.
 
+No cartão **Jobs e polling**, a proporção de esperas de pelo menos 60 s usa somente consultas com configuração conhecida: valor explícito ou o padrão de 60 s quando o argumento foi omitido. Falhas e consultas de encerramento não se aplicam; registros sem evidência suficiente são desconhecidos. `longWaitPolls` e `longWaitPollPct` usam esse denominador, detalhado em `polling.wait`. A duração p50/p95 mede a resposta das consultas com configuração e tempo observados (não o intervalo entre consultas nem o tempo total do job). Uma resposta rápida pode ter uma espera configurada longa. A janela não recebe aprovação automática com base na duração de espera.
+
 ### Notas do candidato MCP Dev Lite 1.5.11
 
 - Um contexto nomeado fica `executando` enquanto houver uma chamada admitida em voo. Após a última conclusão, inclusive com erro, fica `ativo` até 299.999 ms e `ocioso` a partir de 300.000 ms. Antes da primeira atividade, aparece como `sem_atividade`. Sessões, heartbeats, tráfego de protocolo e recusas antes do handler deixam o relógio do contexto como estava. O navegador atualiza os tempos localmente a partir do relógio recebido do servidor.
@@ -178,6 +180,22 @@ O botão **Sair** envia `POST /logs/logout`, invalida a sessão em memória e re
 
 - O painel abre em 1.5.12, com 1.5.11 como baseline. Os KPIs operacionais mantêm suas fórmulas.
 - `task-kpis` é um relatório local somente leitura para tarefas do piloto de catálogo com identificação explícita. Não muda o painel nem os KPIs legados por reserva. Consulte `docs/PILOTO-LUISY.md` para os limites do relatório.
+
+### MCP Dev Lite 1.5.13 — histórico por contexto
+
+- A janela padrão dos KPIs é 1.5.13, com 1.5.12 como baseline. O histórico por contexto recupera chamadas admitidas de qualquer versão ainda presente nos segmentos lidos.
+
+- Na aba **Contextos**, selecione um contexto nomeado para consultar suas últimas dez chamadas de ferramenta concluídas e as chamadas admitidas em andamento. A lista mostra horário, ferramenta, estado, resultado resumido e duração, sem argumentos, saídas ou detalhes de erro. O feed global de **Execucoes** continua separado e com os mesmos limites.
+- Cinco minutos desde a última conclusão admitida mudam o estado para `ocioso`, mas não removem o histórico. Em memória, o histórico tem até 1.024 contextos e descarta o contexto com a conclusão mais antiga quando o limite é atingido e chega outro contexto mais recente. O painel indica cobertura parcial. Tráfego de um contexto já retido não ocupa vagas de outro. As sessões e chamadas em voo não dependem desse histórico.
+- Ao reiniciar, o painel recompõe o histórico dos dois segmentos disponíveis na auditoria local (`audit.jsonl` e `.1`), na faixa já lida para hidratação. Não é um arquivo permanente: registros rotacionados fora desses segmentos ou expurgados pela política existente não podem ser recompostos. Os totais de uma linha recuperada podem refletir apenas as chamadas ainda observáveis, nunca uma contagem vitalícia.
+
+### MCP Dev Lite 1.5.14 — arquivamento de contextos
+
+- A janela padrão dos KPIs é 1.5.14, com 1.5.13 como referência.
+
+- Na aba **Contextos**, use **Arquivar** na linha desejada. Para consultá-la ou reverter a ação, abra **Arquivados** e use **Restaurar**. Não se pode arquivar `sem_contexto` nem um contexto com chamada admitida em andamento.
+- Arquivar só altera a visualização. Não encerra sessões, não bloqueia novas chamadas, não altera a aba **Execucoes** nem apaga a auditoria. Novas chamadas não removem a marca de arquivamento automaticamente. Se a auditoria já não contiver execuções retidas, o item arquivado continua consultável, mas restaurá-lo não recria o histórico.
+- O estado contém apenas ID e horário de arquivamento em `context-archives.json`, no diretório de dados do servidor. Sobrevive ao reinício e tem limite de 1.024 contextos, sem expurgo automático. O armazenamento requer instância única em Linux com `/proc/self/fd` e um sistema de arquivos que suporte sincronização de diretórios. Se o armazenamento estiver indisponível, a aba continua exibindo a telemetria e suspende as ações de arquivamento até a leitura voltar a funcionar. Inclua esse arquivo no backup se existir; um runtime anterior não o utiliza.
 
 Além disso, a aplicação escreve em stdout/stderr:
 

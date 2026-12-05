@@ -15,6 +15,7 @@ import { DevAgentOAuthProvider } from "./oauth.js";
 import { MCP_SERVER_VERSION, auditLogPath, auditToolCall } from "./audit.js";
 import { compactAuditFiles, configuredExpiredVersions } from "./audit-retention.js";
 import { McpMonitor, renderMonitorLoginHtml } from "./monitor.js";
+import { ContextArchiveStore, isNamedContextId } from "./context-archive.js";
 
 const PORT = Number(process.env.PORT ?? 3000);
 const HOST = process.env.HOST ?? "0.0.0.0";
@@ -70,6 +71,8 @@ await monitor.hydrateFromAuditFile(auditPath);
 
 const oauthProvider = new DevAgentOAuthProvider(DATA_DIR, APPROVAL_PASSWORD, monitor);
 const mcpUrl = new URL("/mcp", PUBLIC_URL);
+const contextArchives = new ContextArchiveStore(DATA_DIR);
+const contextArchivesRoute = /^\/logs\/context-archives\/?$/i;
 
 interface AuditRequestContext {
   remoteIp?: string;
@@ -283,7 +286,7 @@ const smallJsonParser = express.json({ limit: "256kb" });
 const MCP_REQUEST_BODY_LIMIT = pilotOnly ? "32kb" : process.env.MCP_REQUEST_BODY_LIMIT?.trim() || "16mb";
 const mcpJsonParser = express.json({ limit: MCP_REQUEST_BODY_LIMIT });
 app.use((req, res, next) => {
-  if (req.path === "/mcp") return next();
+  if (req.path === "/mcp" || (req.method === "POST" && contextArchivesRoute.test(req.path))) return next();
   return smallJsonParser(req, res, next);
 });
 
@@ -478,7 +481,11 @@ async function requireMonitorAuth(req: Request, res: Response, next: NextFunctio
       return;
     }
   }
-  if (await checkMonitorAuth(req, res)) next();
+  const auth = await checkMonitorAuth(req, res);
+  if (auth) {
+    res.locals.monitorAuth = auth;
+    next();
+  }
 }
 
 const monitorFormParser = express.urlencoded({ extended: false, limit: "8kb" });
@@ -528,7 +535,53 @@ app.post("/logs/logout", (req: Request, res: Response) => {
 });
 
 const monitorRouter = express.Router();
+monitorRouter.all(contextArchivesRoute, (_req, res, next) => {
+  res.setHeader("Cache-Control", "no-store");
+  next();
+});
 monitorRouter.use("/logs", requireMonitorAuth);
+monitorRouter.get(contextArchivesRoute, (_req, res) => {
+  try {
+    res.json({ archived: contextArchives.list() });
+  } catch {
+    res.status(503).json({ error: "Arquivo de contextos indisponível." });
+  }
+});
+const archiveJsonParser = express.json({ limit: "1kb", inflate: false });
+const archiveOrigin = new URL(PUBLIC_URL).origin;
+monitorRouter.post(contextArchivesRoute, (req, res, next) => {
+  const auth = res.locals.monitorAuth as AuthContext;
+  if (auth.type !== "static" || req.headers.origin !== archiveOrigin) {
+    res.status(403).json({ error: "A alteração exige operador e origem autorizada." });
+    return;
+  }
+  if (!req.is("application/json")) {
+    res.status(415).json({ error: "Envie a alteração em JSON." });
+    return;
+  }
+  archiveJsonParser(req, res, (error?: { status?: number }) => {
+    if (error) {
+      res.status(error.status === 415 ? 415 : 400).json({ error: "Corpo JSON inválido ou acima do limite." });
+      return;
+    }
+    next();
+  });
+}, (req, res) => {
+  const { action, context_id: id } = req.body ?? {};
+  if ((action !== "archive" && action !== "restore") || !isNamedContextId(id) || Object.keys(req.body).length !== 2) {
+    res.status(400).json({ error: "Ação ou contexto inválido." });
+    return;
+  }
+  try {
+    const result = monitor.updateContextArchive(contextArchives, action, id);
+    if (result === "unknown") res.status(404).json({ error: "Contexto desconhecido." });
+    else if (result === "running") res.status(409).json({ error: "Este contexto tem uma chamada em andamento." });
+    else if (result === "capacity") res.status(409).json({ error: "O limite de contextos arquivados foi atingido." });
+    else res.json({ ok: true });
+  } catch {
+    res.status(503).json({ error: "Arquivo de contextos indisponível." });
+  }
+});
 monitorRouter.use(monitor.router());
 app.use(monitorRouter);
 

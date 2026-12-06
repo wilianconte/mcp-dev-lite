@@ -33,7 +33,7 @@ Para minimizar latência, evitar timeouts de proxy (Cloudflare/HTTP ~100s) e red
 
 | Necessidade do Agente | Ferramenta Recomendada | Anti-padrão (Evitar) |
 |---|---|---|
-| Verificar a implementação de um módulo no ChatGPT, sem piloto | Confirme objetivo, repositório, alvo, ref quando aplicável e `context_id`. Use `git_overview` para branch/commit, `search_code` para localizar evidências, `read_file` para um arquivo ou `read_files` para vários arquivos/faixas. | Usar `start_run` sem reserva, inventar `run_id` ou mudar o contexto entre chamadas da mesma tarefa |
+| Verificar a implementação de um módulo no ChatGPT | Confirme objetivo, repositório, alvo, ref quando aplicável e `context_id`. Use `git_overview` para branch/commit, `search_code` para localizar evidências, `read_file` para um arquivo ou `read_files` para vários arquivos/faixas. | Pedir `run_id` ou mudar o contexto entre chamadas da mesma tarefa |
 | Descobrir onde estão arquivos por nome, extensão ou caminho | `find_files` (ex.: `pattern='sidebar'`, `pattern='*.spec.ts'`) ou `list_directory(max_depth=3)` | `run_command` com `find`, `ls -R` ou `search_code` procurando nome de arquivo |
 | Procurar onde uma função, componente, rota ou string é usada | `search_code` (com `path` do projeto e `fixed_strings=true` quando literal) | `run_command` com `grep -rn` ou `rg` via bash |
 | Ler 2 ou mais arquivos relacionados (ex.: `package.json` + `tsconfig.json` + rotas) | `read_files` (até 20 arquivos em paralelo) | Múltiplas chamadas sequenciais a `read_file` ou `cat`/`head`/`sed` via `run_command` |
@@ -49,7 +49,7 @@ Em cada `tools/call`, informe `arguments.context_id`, inclusive em consultas, co
 
 Se ainda não houver ID confirmado, pergunte no mesmo turno: “Qual é o context_id desta tarefa?”. Aguarde a resposta; não invente um ID, não repita a chamada sem ele nem contorne por outra ferramenta. Se a resposta for `CONTEXT_REQUIRED` / `ASK_USER_FOR_CONTEXT`, a ferramenta não executou. Retome a mesma operação, mudando apenas o necessário para incluir o ID. Se a sessão tiver um contexto vinculado, a chamada ainda precisa enviar explicitamente aquele mesmo ID.
 
-As descrições em `tools/list` orientam o uso. O schema aceita a omissão somente para que o servidor possa devolver a recusa com instruções. OAuth e operações de protocolo que não invocam ferramentas (`initialize`, `tools/list`, ping e encerramento) não passam por essa guarda; isso não concede acesso a nenhuma ferramenta. `context_id` não autentica o chat, não muda permissões, não cria reserva e não substitui `run_id`.
+As descrições em `tools/list` orientam o uso. O schema aceita a omissão somente para que o servidor possa devolver a recusa com instruções. OAuth e operações de protocolo que não invocam ferramentas (`initialize`, `tools/list`, ping e encerramento) não passam por essa guarda; isso não concede acesso a nenhuma ferramenta. `context_id` não autentica o chat, não muda permissões e não cria reserva. Nenhuma ferramenta geral exige `run_id`; o fluxo legado permanece apenas no piloto dedicado.
 
 Exemplo de argumentos de `poll_command`: `{ "job_id": "<job_id retornado>", "wait_ms": 60000, "context_id": "tarefa-api-42" }`. Use o mesmo `context_id` que foi enviado a `start_command`. Veja também [recuperação e reserva no LUISY](./PILOTO-LUISY.md#consulta-direta-no-oauth-compartilhado).
 

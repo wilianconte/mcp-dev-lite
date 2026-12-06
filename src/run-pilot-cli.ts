@@ -117,10 +117,13 @@ async function main(args: string[]) {
     print(taskEfficiency(args[1], args[2]));
     return 0;
   }
-  const dir = privateRunDirectory(process.env.MCP_RUN_PILOT_DATA_DIR ?? "");
-  const oauthDir = process.env.MCP_RUN_PILOT_SHARED?.toLowerCase() === "true"
-    ? path.resolve(process.env.MCP_DATA_DIR || "data") : dir;
   const [command, ...a] = args;
+  const sharedPilot = process.env.MCP_RUN_PILOT_SHARED?.toLowerCase() === "true";
+  if (sharedPilot && (command === "reserve" || command === "reserve-executor")) {
+    throw new RunPilotError("SHARED_RUN_RESERVATIONS_RETIRED");
+  }
+  const dir = privateRunDirectory(process.env.MCP_RUN_PILOT_DATA_DIR ?? "");
+  const oauthDir = sharedPilot ? path.resolve(process.env.MCP_DATA_DIR || "data") : dir;
   if (command === "clients" && a.length === 0) { print(listClients(oauthDir)); return 0; }
   const executorBridge = process.env.MCP_EXECUTOR_BRIDGE === "true";
   const store = openRunStore(path.join(dir, "runs.sqlite"), Date.now, { executorBridge });

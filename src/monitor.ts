@@ -32,8 +32,8 @@ const CONTEXT_OUTCOMES = new Set<ToolOutcome>([
 const CURRENT_KPI_WINDOW = `v${MCP_SERVER_VERSION}`;
 const BASELINE_KPI_WINDOW = `v${previousVersion}`;
 const historicalKpiPeriods = new Map(Array.from(releasePeriods).filter(([v]) => !configuredExpiredVersions.has(v)));
-// Defaults checked against src/tools.ts in f198b22, 8b0e916, e1013fe and b3df999 respectively.
-const HISTORICAL_POLL_DEFAULTS = new Map([["1.4.6", 60_000], ["1.5.13", 60_000], ["1.5.14", 60_000], ["1.5.15", 60_000]]);
+// Defaults checked against src/tools.ts in f198b22, 8b0e916, e1013fe, b3df999 and a6da389 respectively.
+const HISTORICAL_POLL_DEFAULTS = new Map([["1.4.6", 60_000], ["1.5.13", 60_000], ["1.5.14", 60_000], ["1.5.15", 60_000], ["1.5.16", 60_000]]);
 const HANDLED_POLL_OUTCOMES = new Set<unknown>(["success", "running", "command_nonzero_exit", "timeout", "killed", "output_limit"]);
 
 type PollWaitSource = "defaulted" | "explicitShort" | "explicitLong" | "notApplicable" | "unknown";

@@ -72,7 +72,7 @@ test('servidor integra auth, sessoes MCP, auditoria, proxy e OAuth PKCE', { time
   const auditPath = path.join(root, 'audit', 'audit.jsonl');
   const dataDir = path.join(root, 'data');
   await mkdir(path.dirname(auditPath), { mode: 0o700 });
-  const history = ['1.5.3', '1.5.8', '1.5.15'].map(version => JSON.stringify({
+  const history = ['1.5.3', '1.5.8', '1.5.16'].map(version => JSON.stringify({
     version, timestamp: new Date().toISOString(), event: 'mcp.tool_call', tool: 'read_file', args: {},
   }));
   await writeFile(auditPath + '.1', history.join('\n') + '\n', { mode: 0o600 });
@@ -106,7 +106,7 @@ test('servidor integra auth, sessoes MCP, auditoria, proxy e OAuth PKCE', { time
   try {
     const health = await waitForHealth(baseUrl, child);
     assert.equal(health.status, 'ok');
-    assert.equal(health.version, '1.5.16');
+    assert.equal(health.version, '1.5.17');
     assert.equal(health.tools, undefined, 'health nao deve enumerar ferramentas publicamente');
 
     const robots = await fetch(`${baseUrl}/robots.txt`, { redirect: 'manual' });
@@ -487,9 +487,9 @@ test('servidor integra auth, sessoes MCP, auditoria, proxy e OAuth PKCE', { time
     assert.equal(kpisRes.status, 200);
     const kpiReport = await kpisRes.json();
     assert.equal(kpiReport.currentVersion, health.version);
-    assert.equal(kpiReport.windowKey, 'v1.5.16');
-    assert.equal(kpiReport.compareKey, 'v1.5.15');
-    assert.deepEqual(Object.keys(kpiReport.versionCounts), ['1.5.16', '1.5.15', '1.5.14']);
+    assert.equal(kpiReport.windowKey, 'v1.5.17');
+    assert.equal(kpiReport.compareKey, 'v1.5.16');
+    assert.deepEqual(Object.keys(kpiReport.versionCounts), ['1.5.17', '1.5.16', '1.5.15']);
     assert.equal(kpiReport.baseline.reliability.totalCalls, 1);
     assert.doesNotMatch(logsHtml, /option value="v1\.5\.1"/);
     assert.equal(await readFile(auditPath + '.1', 'utf8'), history.slice(2).join('\n') + '\n');

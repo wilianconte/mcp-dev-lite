@@ -5,6 +5,7 @@ import { MCP_SERVER_VERSION } from "./version.js";
 // Ordem de publicacao anterior: a primeira entrada e a baseline do painel.
 // 1.5.5 foi candidata local; a versao atual e incluida via MCP_SERVER_VERSION.
 export const releasePeriods = new Map([
+  ["1.5.16", "06/dez"],
   ["1.5.15", "06/dez"],
   ["1.5.14", "03/dez–05/dez"],
   ["1.5.13", "03/dez"],

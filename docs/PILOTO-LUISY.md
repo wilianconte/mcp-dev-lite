@@ -1,15 +1,14 @@
-# Piloto LUISY — envios, comprovação e métricas (`1.5.7`)
+# Piloto LUISY — compatibilidade, envios, comprovação e métricas
 
-## Na instância atual (modo compartilhado)
+## Conector normal e histórico compartilhado
 
-- Com Node.js 22.13+ e bind em loopback, configure `MCP_RUN_PILOT_SHARED=true` e `MCP_RUN_PILOT_DATA_DIR` em um diretório **privado 0700 e separado**. Não mude `MCP_DATA_DIR`, `PUBLIC_URL`, porta, OAuth ou endpoint `/mcp`. O registro do piloto usa `runs.sqlite` nesse novo diretório, separado do estado OAuth e da auditoria geral.
-- O mesmo LUISY OAuth descobre as três ferramentas após uma atualização do catálogo. Clientes por token estático continuam com as 18 ferramentas gerais. Para criar uma tentativa, o controlador local precisa vincular o `run_id` a **um** cliente OAuth autorizado. Sem reserva correspondente, as ferramentas do piloto não executam. Configure essas mesmas variáveis no controlador; `clients` lê apenas metadados mínimos do OAuth existente.
-- Enquanto houver reserva, **todas as sessões daquele OAuth** têm chamadas a ferramentas gerais recusadas, mesmo que o catálogo ainda mostre seus nomes. O painel `/logs` exige a credencial do operador; OAuth de conector não entra. Antes de reservar, confirme que não há execução geral ou job pendente para o cliente. A reserva não autentica uma janela nem é isolamento de processos contra outros clientes com permissões amplas. Limite a uma conversa supervisionada, sem tarefas mutantes.
-- Verifique `/health`: `version: "1.5.7"`, `mode: "run-pilot-shared"`. Para rollback, preserve o banco e retire o override do modo compartilhado numa janela autorizada. Só libere o chat após reconciliação explícita.
+- OAuth e token estático descobrem as mesmas 18 ferramentas gerais. `start_run`, `finish_run` (não existe alias `end_run`), `list_plan_modules` e `record_progress` não são anunciadas nem executadas nesse endpoint. Atualize o catálogo do conector; em tarefas comuns, não peça `run_id`.
+- Se a instância ainda usa `MCP_RUN_PILOT_SHARED=true`, preserve a configuração, o diretório privado do `runs.sqlite`, a auditoria e o OAuth. O modo continua reportando `run-pilot-shared` em `/health` por compatibilidade, mas não publica ferramentas do piloto. Não desligue a flag isoladamente: com `MCP_RUN_PILOT_DATA_DIR` configurado, isso selecionaria o piloto dedicado, não o catálogo normal.
+- A CLI em modo compartilhado recusa `reserve` e `reserve-executor`. Consultas locais ao histórico e a reconciliação de tentativas existentes continuam disponíveis. Uma reserva antiga continua bloqueando as ferramentas gerais para seu principal OAuth até a reconciliação explícita pelo operador; não é liberada automaticamente. Antes de trocar a versão, confira o estado das reservas sem apagar o histórico.
 
 ## Consulta direta no OAuth compartilhado
 
-`start_run` registra o início de uma tentativa com reserva válida usando o `run_id` fornecido pelo Xico. A criação de reservas cabe ao controlador local. Para diagnóstico direto, confirme com o usuário o objetivo, o repositório, o alvo, a ref quando aplicável e um `context_id` opaco e sem segredos. Use o mesmo contexto durante a tarefa. Se o usuário já confirmou o escopo e o ID, reutilize ambos.
+Para diagnóstico direto, confirme com o usuário o objetivo, o repositório, o alvo, a ref quando aplicável e um `context_id` opaco e sem segredos. Use o mesmo contexto durante a tarefa. Se o usuário já confirmou o escopo e o ID, reutilize ambos. Não é necessário abrir ou finalizar uma tentativa.
 
 Por exemplo, para investigar o roteamento no repositório fictício `/repos/exemplo` na ref `main`, depois de confirmar o ID `d7f2c9a1`, faça as leituras necessárias.
 
@@ -20,22 +19,22 @@ read_file({ path: "/repos/exemplo/src/routes.ts", limit: 40, context_id: "d7f2c9
 read_files({ files: [{ path: "/repos/exemplo/src/routes.ts", offset: 41, limit: 20 }], context_id: "d7f2c9a1" })
 ```
 
-- Todas as ferramentas, inclusive as do piloto, exigem `arguments.context_id` explícito. O ID é informado ou confirmado pelo usuário, não contém segredos e tem de 1 a 128 caracteres ASCII após aparar espaços: comece com letra ou dígito e use apenas letras, dígitos e `._~-`. `sem_contexto` é reservado. O ID só correlaciona telemetria; não substitui autenticação nem `run_id`.
+- Todas as ferramentas exigem `arguments.context_id` explícito. O ID é informado ou confirmado pelo usuário, não contém segredos e tem de 1 a 128 caracteres ASCII após aparar espaços: comece com letra ou dígito e use apenas letras, dígitos e `._~-`. `sem_contexto` é reservado. O ID só correlaciona telemetria e não substitui autenticação.
 - Não há herança que dispense o argumento. `CONTEXT_REQUIRED` traz a ação `ASK_USER_FOR_CONTEXT` e instrui, no primeiro bloco de texto, a perguntar ao usuário, aguardar e retomar a mesma operação. Um ID inválido retorna `CONTEXT_INVALID`; um ID diferente do vinculado no transporte retorna `CONTEXT_MISMATCH` / `MATCH_OR_REOPEN_CONTEXT`: informe o ID confirmado da sessão ou abra outra sessão para o contexto correto. Recusas de contexto não executam a operação nem registram seus argumentos ou resultados. Um ID avulso não vincula a sessão.
 - O painel acumula em memória os totais de chamadas e erros dos primeiros 64 IDs de contexto avulso distintos por sessão, inclusive enquanto ela estiver no histórico de sessões encerradas. Chamadas com IDs excedentes continuam normalmente. Esses IDs seguem na auditoria e aparecem no painel enquanto houver chamadas em execução ou no histórico recente. Quando essas chamadas saem do histórico, sua contribuição aos totais do painel expira. O limite vale pelo ciclo da sessão.
-- Depois de validar o contexto, o servidor aplica as guardas de reserva existentes. Enquanto o cliente OAuth tiver uma reserva ativa, use apenas as ferramentas do piloto. Em `RUN_NOT_AVAILABLE`, o primeiro bloco de texto mantém o código literal e o segundo traz a orientação. No OAuth compartilhado, `structuredContent` inclui `code: "RUN_NOT_AVAILABLE"` e `action: "CONFIRM_CONTEXT_OR_REQUEST_RESERVATION"`. A resposta é idêntica para IDs desconhecidos, de outro cliente ou de tentativas liberadas. Não invente nem reenvie um `run_id` após a recusa. Na instância dedicada, peça uma reserva válida ao Xico.
+- Se uma reserva legada bloquear o cliente OAuth, peça ao operador para reconciliá-la. Não procure ferramentas do piloto no conector normal nem tente contornar o bloqueio.
 - Quando o transporte exige contexto, configure o cliente MCP para enviá-lo no `initialize` pelo cabeçalho `X-MCP-Context-Id` ou por `params._meta["com.criaelo/mcp-context-id"]`. Essa configuração depende do transporte do cliente. As respostas HTTP 400 com JSON-RPC `-32602` incluem `error.data` com orientação e ação para `CONTEXT_REQUIRED`, `CONTEXT_INVALID` e `CONTEXT_MISMATCH`. Para trocar de contexto vinculado, abra uma nova sessão com o ID desejado no `initialize`. `MCP_REQUIRE_CONTEXT_ID` continua sendo opt-in.
 
 ### Aceite no ChatGPT
 
 A regra por chamada é global: não depende de listas de clientes ou de `MCP_REQUIRE_CONTEXT_ID`. Mantenha a autenticação e a descoberta do catálogo disponíveis antes de solicitar um ID. No aceite, confira a pergunta real do ChatGPT, nenhuma execução antes da resposta e a retomada da mesma chamada com o ID confirmado, também visível na auditoria. Atualize o catálogo no cliente para que as descrições novas apareçam.
 
-## Isolamento e implantação em instância separada (alternativa)
+## Piloto legado: somente em instância dedicada
 
 - O modo normal não registra as ferramentas do piloto. Habilite o piloto em **outra instância**, com Node.js 22.13+ (testado em 22.23.1), porta de loopback, URL HTTPS, cliente OAuth e diretório de dados exclusivos. Não reaproveite OAuth, senha, diretório `data` nem o hostname do serviço geral. Use uma conta de serviço sem sudo com os privilégios mínimos; a instância HTTP não precisa de acesso direto ao repositório do plano. A captura é feita pelo controlador local autorizado.
 - Prepare um arquivo de ambiente privado para a instância com `HOST=127.0.0.1`, porta distinta (ex.: `3011` após verificar), `PUBLIC_URL=https://<hostname-aprovado>`, `MCP_RUN_PILOT_DATA_DIR=<diretório-privado-absoluto-modo-0700>` e valores fortes, distintos, para `MCP_AUTH_TOKEN` e `OAUTH_APPROVAL_PASSWORD`. O primeiro serve ao login separado do painel e **não** é aceito em `/mcp` no piloto. O token OAuth do conector não acessa `/logs`; não forneça a credencial do painel ao ChatGPT. `MCP_AUDIT_STDERR=false` é recomendado para não duplicar auditoria no journal. Não grave segredos no repositório. `MCP_AUDIT_MAX_BYTES` limita o JSONL e sua rotação (padrão 20 MiB por arquivo, exceto margem da última linha). `MCP_AUDIT_LOG_PATH` é substituído pelo arquivo no diretório exclusivo do piloto.
 - Verifique `GET /health` com a versão e `mode: "run-pilot"`, segurança OAuth, DNS/túnel HTTPS e catálogo do endpoint isolado. Só então adicione/atualize uma **conexão piloto separada** no ChatGPT e deixe o usuário autorizar. Não redirecione a conexão normal para o piloto. Em rollback, remova apenas a rota piloto e preserve o diretório de dados; não reinicie a instância normal como parte do piloto.
-- A versão anterior publicada, usada como baseline da auditoria geral, é `1.5.6`. `1.5.5` foi uma candidata local, não uma baseline publicada. Não faça restart da unidade geral com `dist` antigo e `package.json` novo: a versão no `/health` vem do manifesto. Implante um artefato completo e coerente e revise a simulação de retenção de auditoria antes do restart. No modo geral `initialize` aceita ausência de contexto por padrão; `MCP_REQUIRE_CONTEXT_ID=true` é opt-in. Contexto não autentica uma janela.
+- Não faça restart da unidade geral com `dist` antigo e `package.json` novo: a versão no `/health` vem do manifesto. Implante um artefato completo e coerente e revise a simulação de retenção de auditoria antes do restart. No modo geral `initialize` aceita ausência de contexto por padrão; `MCP_REQUIRE_CONTEXT_ID=true` é opt-in. Contexto não autentica uma janela.
 
 ## Procedimento de um único chat
 
@@ -50,7 +49,7 @@ Ferramentas remotas: `start_run({run_id,context_id})`, `list_plan_modules({run_i
 
 ## Retorno do executor em teste local
 
-Prefira uma instância de teste do piloto com um `MCP_RUN_PILOT_DATA_DIR` novo, privado e isolado. Use `MCP_EXECUTOR_BRIDGE=true` no servidor e na CLI do teste. Sem o opt-in, ficam disponíveis as três ferramentas e o schema de resultado do catálogo. O opt-in acrescenta `record_progress` para OAuth e as duas formas de relato do executor a `finish_run`. A regra de uma reserva ativa e o bloqueio das ferramentas gerais para o OAuth reservado continuam valendo. A identidade da janela permanece `chatOrigin: unattested`.
+Use uma instância dedicada de teste com um `MCP_RUN_PILOT_DATA_DIR` novo, privado e isolado. Use `MCP_EXECUTOR_BRIDGE=true` no servidor e na CLI do teste. Sem o opt-in, ficam disponíveis as três ferramentas do piloto e o schema de resultado do catálogo. O opt-in acrescenta `record_progress` para OAuth e as duas formas de relato do executor a `finish_run`. Permanece a regra de uma reserva ativa; o catálogo dedicado não expõe ferramentas gerais. A identidade da janela permanece `chatOrigin: unattested`.
 
 ```text
 node dist/run-pilot-cli.js reserve-executor RUN_ID TASK_ID BINDING_ID CHAT_URL OAUTH_CLIENT_ID PRAZO_UTC_ISO

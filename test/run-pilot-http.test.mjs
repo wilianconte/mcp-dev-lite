@@ -190,13 +190,13 @@ test('instância isolada do piloto aceita OAuth sem header custom, mas não ferr
   assert.match(audit, /finish_run/); assert.doesNotMatch(audit, /catalog-private-synthetic-name|synthetic-static-not-for-pilot/);
 });
 
-async function sharedFixture(t, executorBridge = false) {
+async function sharedFixture(t, executorBridge = false, shared = true) {
   const port = await portOnLoopback();
   const base = `http://127.0.0.1:${port}`;
   const dir = await mkdtemp(path.join(os.tmpdir(), 'mcp-run-shared-'));
   const normal = path.join(dir, 'normal'), pilot = path.join(dir, 'pilot');
-  const auditPath = path.join(normal, 'audit.jsonl');
-  const env = { MCP_DATA_DIR: normal, MCP_RUN_PILOT_DATA_DIR: pilot, MCP_RUN_PILOT_SHARED: 'true', MCP_EXECUTOR_BRIDGE: String(executorBridge) };
+  const auditPath = path.join(shared ? normal : pilot, 'audit.jsonl');
+  const env = { MCP_DATA_DIR: normal, MCP_RUN_PILOT_DATA_DIR: pilot, MCP_RUN_PILOT_SHARED: String(shared), MCP_EXECUTOR_BRIDGE: String(executorBridge) };
   let child;
   const stopServer = async () => {
     if (child.exitCode === null && child.signalCode === null) { child.kill(); await once(child, 'close'); }
@@ -210,7 +210,7 @@ async function sharedFixture(t, executorBridge = false) {
     for (let i = 0; i < 80; i++) {
       try { health = await (await fetch(`${base}/health`)).json(); break; } catch { await wait(25); }
     }
-    assert.equal(health?.mode, 'run-pilot-shared');
+    assert.equal(health?.mode, shared ? 'run-pilot-shared' : 'run-pilot');
   };
   t.after(async () => {
     await stopServer();
@@ -231,8 +231,55 @@ const names = async (rpc) => new Set((await rpc('tools/list', {})).body.result.t
 const tool = (rpc, name, args) => rpc('tools/call', { name, arguments: args });
 const catalogTools = ['start_run', 'list_plan_modules', 'finish_run'];
 
-test('contexto explícito é obrigatório para escrita e piloto, inclusive em sessão vinculada', { timeout: 20_000 }, async (t) => {
+test('o catálogo compartilhado OAuth não anuncia nem executa o fluxo legado de runs', { timeout: 20_000 }, async t => {
   const { base, dir, env, context, auditPath } = await sharedFixture(t, true);
+  const identity = await oauth(base, 'fixture-shared-deprecation');
+  const hello = await post(base, identity.token, 'initialize', init);
+  assert.ok(hello.session);
+  assert.doesNotMatch(hello.body.result.instructions, /\b(?:start_run|end_run|finish_run|list_plan_modules|record_progress|run_id)\b/);
+  const rpc = await context(identity.token);
+  const staticNames = await names(await context(token));
+  const exposed = await names(rpc);
+  assert.equal(staticNames.size, 18);
+  assert.deepEqual(exposed, staticNames);
+  const run_id = randomUUID();
+  const context_id = 'fixture-deprecation';
+  const store = openRunStore(path.join(env.MCP_RUN_PILOT_DATA_DIR, 'runs.sqlite'));
+  t.after(() => store.close());
+  store.reserve({ runId: run_id, taskId: 'deprecation', bindingId: 'fixture', writer: identity.clientId,
+    deadlineMs: Date.now() + 60_000,
+    chatUrl: 'https://chatgpt.com/g/g-p-0123456789abcdef0123456789abcdef-fixture/c/01234567-abcd-4123-a123-0123456789ab',
+  }, () => ({ sha256: 'a'.repeat(64), modules: ['fixture'] }));
+  const before = store.status(run_id);
+  for (const name of [...catalogTools, 'end_run', 'record_progress']) {
+    const { body } = await tool(rpc, name, { run_id, context_id });
+    assert.match(body.error?.message ?? body.result?.content?.[0]?.text ?? '', /not found|not registered|unknown tool/i, name);
+  }
+  assert.deepEqual(store.status(run_id), before);
+  store.release(run_id, 'operator_reconciled');
+  const listed = (await tool(rpc, 'list_directory', { path: dir, context_id })).body.result;
+  assert.equal(listed.isError, undefined);
+  const rows = (await readFile(auditPath, 'utf8')).trim().split('\n').map(JSON.parse);
+  assert.deepEqual(rows.filter(row => row.event === 'mcp.tool_call').map(row => [row.tool, row.context_id]), [['list_directory', context_id]]);
+});
+
+test('a CLI não cria novas reservas no modo compartilhado legado', { timeout: 20_000 }, async t => {
+  const { base, env } = await sharedFixture(t, true);
+  const writer = await oauth(base, 'fixture-no-new-runs');
+  const chat = 'https://chatgpt.com/g/g-p-0123456789abcdef0123456789abcdef-fixture/c/01234567-abcd-4123-a123-0123456789ab';
+  const deadline = new Date(Date.now() + 60_000).toISOString();
+  const input = JSON.stringify({ schema_version: 1, modules: [{ id: 'api' }], initiatives: [{ module: 'api', status: 'EXECUTING' }] });
+  for (const [command, flags] of [['reserve', ['--catalog-stdin']], ['reserve-executor', []]]) {
+    const result = spawnSync(process.execPath, ['dist/run-pilot-cli.js', command, randomUUID(), 'fixture', 'fixture', chat, writer.clientId, deadline, ...flags],
+      { env, input, encoding: 'utf8' });
+    assert.match(result.stderr, /^SHARED_RUN_RESERVATIONS_RETIRED$/m, command);
+    assert.equal(result.status, 2, command);
+  }
+  assert.equal(JSON.parse(execFileSync(process.execPath, ['dist/run-pilot-cli.js', 'active'], { env, encoding: 'utf8' })), null);
+});
+
+test('contexto explícito é obrigatório para todas as ferramentas gerais, inclusive em sessão vinculada', { timeout: 20_000 }, async (t) => {
+  const { base, dir, context, auditPath } = await sharedFixture(t, true);
   const writer = await oauth(base, 'context-required-coverage');
   const rpc = await context(token);
   const oauthRpc = await context(writer.token);
@@ -277,24 +324,9 @@ test('contexto explícito é obrigatório para escrita e piloto, inclusive em se
   await assert.rejects(access(absent), { code: 'ENOENT' });
   assert.equal(await readFile(file, 'utf8'), args.content);
 
-  const runId = randomUUID();
-  const store = openRunStore(path.join(env.MCP_RUN_PILOT_DATA_DIR, 'runs.sqlite'), Date.now, { executorBridge: true });
-  t.after(() => store.close());
-  store.reserve({ runId, taskId: 'context-coverage', bindingId: 'cccc-epoch-1', writer: writer.clientId, deadlineMs: Date.now() + 60_000,
-    chatUrl: 'https://chatgpt.com/g/g-p-0123456789abcdef0123456789abcdef-fixture/c/01234567-abcd-4123-a123-0123456789ab',
-  }, () => ({ sha256: 'a'.repeat(64), modules: ['fixture-only'] }));
-  const before = store.status(runId);
-  const pilotCalls = {
-    start_run: { run_id: runId }, list_plan_modules: { run_id: runId },
-    record_progress: { run_id: runId, progress: { seq: 1, stage: 'analysis', state: 'in_progress' } },
-    finish_run: { run_id: runId, result: { status: 'blocked', code: 'tool_error' } },
-  };
-  for (const [name, input] of Object.entries(pilotCalls)) await assertRequired(oauthRpc, name, input);
-  assert.deepEqual(store.status(runId), before);
-  assert.equal((await tool(oauthRpc, 'start_run', { run_id: runId, context_id: contextId })).body.result.isError, undefined);
-  for (const [client, expected] of [[rpc, calls], [oauthRpc, { ...calls, ...pilotCalls }]]) {
+  for (const client of [rpc, oauthRpc]) {
     const entries = (await client('tools/list', {})).body.result.tools;
-    assert.deepEqual(entries.map(x => x.name).sort(), Object.keys(expected).sort());
+    assert.deepEqual(entries.map(x => x.name).sort(), Object.keys(calls).sort());
     for (const entry of entries) {
       assert.ok(Object.hasOwn(entry.inputSchema.properties, 'context_id'), entry.name);
       assert.match(entry.description, /context_id.*obrigatório/i, entry.name);
@@ -302,7 +334,7 @@ test('contexto explícito é obrigatório para escrita e piloto, inclusive em se
   }
   const rows = (await readFile(auditPath, 'utf8')).trim().split('\n').map(JSON.parse);
   const refused = rows.filter(r => r.error === 'CONTEXT_REQUIRED');
-  assert.equal(refused.length, 2 + 2 * Object.keys(calls).length + Object.keys(pilotCalls).length);
+  assert.equal(refused.length, 2 + 2 * Object.keys(calls).length);
   assert.ok(refused.every(r => r.context_id === null && Object.keys(r.args).length === 0 && !r.result));
   assert.ok(rows.filter(r => r.result).every(r => r.context_id === contextId));
 });
@@ -363,7 +395,6 @@ test('leituras pedem contexto e mantêm auditoria e métricas de lotes', { timeo
     chatUrl: 'https://chatgpt.com/g/g-p-0123456789abcdef0123456789abcdef-fixture/c/01234567-abcd-4123-a123-0123456789ab',
   }, () => ({ sha256: 'a'.repeat(64), modules: ['fixture-only'] }));
   assert.equal((await tool(rpc, 'read_file', { path: file, context_id: 'fixture-reserved' })).body.result.content[0].text, 'RUN_ACTIVE_ONLY_PILOT_TOOLS_ALLOWED');
-  assert.equal((await tool(rpc, 'start_run', { run_id: runId, context_id: 'fixture-reserved' })).body.result.isError, undefined);
   const audit = await readFile(auditPath, 'utf8');
   const rows = audit.trim().split('\n').map(line => JSON.parse(line));
   assert.doesNotMatch(audit, /missing-target-not-to-log/);
@@ -373,29 +404,16 @@ test('leituras pedem contexto e mantêm auditoria e métricas de lotes', { timeo
   assert.equal(snapshot.contexts.find(x => x.contextId === contextId).totalCalls, 5); // Live monitor includes the rejected request on the bound session, without counting it as admitted.
 });
 
-test('consulta direta com OAuth recebe orientação de recuperação e correlaciona leituras sem reservar um piloto', { timeout: 20_000 }, async (t) => {
+test('consulta direta com OAuth orienta e correlaciona leituras sem sugerir um piloto', { timeout: 20_000 }, async (t) => {
   const { base, dir, auditPath, context, env } = await sharedFixture(t, true);
   const writer = await oauth(base, 'direct');
   const rpc = await context(writer.token);
-  const missingRunId = randomUUID();
-  const runError = (await tool(rpc, 'start_run', { run_id: missingRunId, context_id: 'fixture-reserved-diagnostic' })).body.result;
-  assert.equal(runError.isError, true);
-  assert.deepEqual(runError.structuredContent, { code: 'RUN_NOT_AVAILABLE', action: 'CONFIRM_CONTEXT_OR_REQUEST_RESERVATION' });
-  assert.equal(runError.content[0].text, 'RUN_NOT_AVAILABLE');
-  assert.match(runError.content[1].text, /usuário.*context_id/i);
-  assert.match(runError.content[1].text, /git_overview/);
-  assert.match(runError.content[1].text, /Xico/);
-  assert.match(runError.content[1].text, /Não invente nem reenvie o run_id/);
-  assert.match(runError.content[1].text, /objetivo, o repositório, o alvo e a ref/);
-  assert.match(runError.content[1].text, /já estiverem confirmados, reutilize-os sem perguntar/);
-  assert.doesNotMatch(JSON.stringify(runError), new RegExp(missingRunId));
-
   const listed = (await rpc('tools/list', {})).body.result.tools;
-  assert.match(listed.find((entry) => entry.name === 'start_run').description, /Não cria reserva nem inicia consulta direta.*run_id fornecido pelo Xico/);
+  assert.ok(listed.every(entry => !Object.hasOwn(entry.inputSchema.properties ?? {}, 'run_id')));
   const scoped = listed.filter((entry) => Object.hasOwn(entry.inputSchema.properties ?? {}, 'context_id'));
   const diagnosticNames = ['git_overview', 'read_file', 'read_files', 'search_code'];
   assert.equal(scoped.length, listed.length);
-  assert.equal(listed.length, 22);
+  assert.equal(listed.length, 18);
   const choice = { git_overview: /branch e commit/, read_file: /um arquivo/, read_files: /vários arquivos/, search_code: /localizar evidências/ };
   for (const { name, description } of scoped) {
     if (choice[name]) assert.match(description, choice[name]);
@@ -437,7 +455,7 @@ test('consulta direta com OAuth recebe orientação de recuperação e correlaci
   const bound = await post(base, writer.token, 'initialize', { ...init, _meta: { 'com.criaelo/mcp-context-id': boundId } });
   assert.ok(bound.session);
   const instructions = bound.body.result.instructions;
-  assert.match(instructions, /start_run não cria reserva nem inicia consulta direta.*run_id fornecido pelo Xico/);
+  assert.doesNotMatch(instructions, /\b(?:start_run|finish_run|end_run|run_id)\b/);
   for (const name of diagnosticNames) assert.ok(instructions.includes(name));
   assert.match(instructions, /context_id fornecido ou confirmado pelo usuário/);
   assert.match(instructions, /passe o mesmo context_id em cada chamada/);
@@ -461,25 +479,24 @@ test('consulta direta com OAuth recebe orientação de recuperação e correlaci
     runId, taskId: 'listar', bindingId: 'cccc-epoch-1', writer: other.clientId, deadlineMs: Date.now() + 60_000,
     chatUrl: 'https://chatgpt.com/g/g-p-0123456789abcdef0123456789abcdef-fixture/c/01234567-abcd-4123-a123-0123456789ab',
   }, () => ({ sha256: 'a'.repeat(64), modules: ['fixture-only'] }));
-  assert.deepEqual((await tool(rpc, 'start_run', { run_id: runId, context_id: 'fixture-reserved-diagnostic' })).body.result, runError);
   const blocked = (await tool(reservedCall, 'search_code', { path: file, pattern: 'mcp-dev-agent', context_id: 'fixture-reserved-diagnostic' })).body.result;
-  assert.deepEqual(blocked, { content: [{ type: 'text', text: 'RUN_ACTIVE_ONLY_PILOT_TOOLS_ALLOWED' }], isError: true });
+  assert.equal(blocked.isError, true);
+  assert.equal(blocked.content[0].text, 'RUN_ACTIVE_ONLY_PILOT_TOOLS_ALLOWED');
+  assert.match(blocked.content[1].text, /operador.*reconciliar a reserva/);
+  assert.doesNotMatch(blocked.content[1].text, /run_id/);
   assert.equal((await tool(reservedCall, 'search_code', { path: file, pattern: 'mcp-dev-agent', context_id: 'sem_contexto' })).body.result.structuredContent.code, 'CONTEXT_INVALID');
   store.release(runId, 'operator_reconciled');
-  assert.deepEqual((await tool(reservedCall, 'start_run', { run_id: runId, context_id: 'fixture-reserved-diagnostic' })).body.result, runError);
 
   const audit = await readFile(auditPath, 'utf8');
   const lines = audit.trim().split('\n').map(line => JSON.parse(line));
   const reads = lines.filter(row => row.tool === 'read_file');
   assert.deepEqual(reads.filter(row => !row.error).map(row => row.context_id ?? null), [contextId, boundId]);
   assert.deepEqual(reads.filter(row => row.error).map(row => [row.error, row.args]), [['CONTEXT_REQUIRED', {}], ['CONTEXT_INVALID', {}], ['CONTEXT_MISMATCH', {}], ['CONTEXT_REQUIRED', {}]]);
-  assert.equal(lines.find(row => row.tool === 'start_run')?.error, 'RUN_NOT_AVAILABLE');
-  assert.deepEqual(lines.filter(row => row.tool === 'start_run').map(row => row.error), Array(3).fill('RUN_NOT_AVAILABLE'));
   assert.deepEqual(lines.filter(row => row.context_id === contextId).map(row => row.tool).sort(), [...diagnosticNames, 'list_directory'].sort());
   assert.deepEqual(lines.filter(row => row.error === 'RUN_ACTIVE_ONLY_PILOT_TOOLS_ALLOWED').map(row => [row.context_id, row.args]), [['fixture-reserved-diagnostic', {}]]);
   assert.equal(lines.find(row => row.tool === 'list_directory')?.context_id, contextId);
   assert.ok(lines.every(row => !Object.hasOwn(row.args, 'context_id')));
-  assert.doesNotMatch(audit, /CONFIRM_CONTEXT_OR_REQUEST_RESERVATION|Não invente nem reenvie|peça ao Xico/);
+  assert.doesNotMatch(audit, /reconciliar a reserva|fixture-reserved-diagnostic.*list_plan_modules/);
   const snapshot = await (await fetch(`${base}/logs/api`, { headers: { authorization: `Bearer ${token}` } })).json();
   const transactions = snapshot.transactions.filter(row => row.contextId === contextId);
   assert.deepEqual(transactions.map(row => row.tool).sort(), [...diagnosticNames, 'list_directory'].sort());
@@ -501,7 +518,7 @@ test('consulta direta com OAuth recebe orientação de recuperação e correlaci
 
 const contextualTool = (rpc, name, args) => tool(rpc, name, { context_id: 'fixture-pilot', ...args });
 
-test('mesmo endpoint mantém catálogo normal e isola o cliente OAuth durante uma tentativa', { timeout: 20_000 }, async (t) => {
+test('modo compartilhado preserva a guarda de reservas legadas e a reconciliação local', { timeout: 20_000 }, async (t) => {
   const { base, dir, env, context } = await sharedFixture(t);
   const writer = await oauth(base, 'writer');
   const other = await oauth(base, 'other');
@@ -511,8 +528,7 @@ test('mesmo endpoint mantém catálogo normal e isola o cliente OAuth durante um
   const listed = await names(call);
   const staticNames = await names(staticCall);
   assert.equal(staticNames.size, 18);
-  assert.equal(listed.size, 21);
-  assert.deepEqual([...listed].filter((name) => !staticNames.has(name)).sort(), [...catalogTools].sort());
+  assert.deepEqual(listed, staticNames);
 
   // OAuth do conector não deve dar acesso ao painel; o login do operador continua.
   const monitor = await fetch(`${base}/logs/api`, { headers: { authorization: `Bearer ${writer.token}` } });
@@ -520,35 +536,32 @@ test('mesmo endpoint mantém catálogo normal e isola o cliente OAuth durante um
   const operator = await fetch(`${base}/logs/api`, { headers: { authorization: `Bearer ${token}` } });
   assert.equal(operator.status, 200);
   const id = randomUUID();
-  const deadline = new Date(Date.now() + 60_000).toISOString();
-  const cli = (input, ...args) => JSON.parse(execFileSync(process.execPath, ['dist/run-pilot-cli.js', ...args], { input,
-    encoding: 'utf8', env }));
-  const catalog = JSON.stringify({ schema_version: 1, modules: [{ id: 'api' }], initiatives: [{ module: 'api', status: 'EXECUTING' }] });
-  cli(catalog, 'reserve', id, 'listar', 'cccc-epoch-1',
-    'https://chatgpt.com/g/g-p-0123456789abcdef0123456789abcdef-fixture/c/01234567-abcd-4123-a123-0123456789ab', writer.clientId, deadline, '--catalog-stdin');
-  assert.equal((await contextualTool(alt, 'start_run', { run_id: id })).body.result.isError, true);
-  assert.equal((await contextualTool(call, 'start_run', { run_id: id })).body.result.isError, undefined);
+  const cli = (...args) => JSON.parse(execFileSync(process.execPath, ['dist/run-pilot-cli.js', ...args], { encoding: 'utf8', env }));
+  const store = openRunStore(path.join(env.MCP_RUN_PILOT_DATA_DIR, 'runs.sqlite'));
+  t.after(() => store.close());
+  store.reserve({ runId: id, taskId: 'listar', bindingId: 'fixture', writer: writer.clientId, deadlineMs: Date.now() + 60_000,
+    chatUrl: 'https://chatgpt.com/g/g-p-0123456789abcdef0123456789abcdef-fixture/c/01234567-abcd-4123-a123-0123456789ab',
+  }, () => ({ sha256: 'a'.repeat(64), modules: ['api'] }));
+  assert.equal(cli('active').runId, id);
   const readArgs = { path: dir };
   assert.equal((await contextualTool(call, 'list_directory', readArgs)).body.result.isError, true);
   assert.equal((await contextualTool(alt, 'list_directory', readArgs)).body.result.isError, undefined);
   assert.equal((await fetch(`${base}/logs/api`, { headers: { authorization: `Bearer ${writer.token}` } })).status, 401);
-  cli(undefined, 'release', id, 'operator_reconciled');
+  cli('release', id, 'operator_reconciled');
+  assert.equal(cli('active'), null);
   assert.equal((await contextualTool(call, 'list_directory', readArgs)).body.result.isError, undefined);
 });
 
-test('executor com OAuth PKCE grava checkpoints e relato para revisão local', { timeout: 20_000 }, async (t) => {
-  const { base, dir, auditPath, env, context, restart } = await sharedFixture(t, true);
+test('executor isolado com OAuth PKCE grava checkpoints e relato para revisão local', { timeout: 20_000 }, async (t) => {
+  const { base, dir, auditPath, env, context, restart } = await sharedFixture(t, true, false);
   const writer = await oauth(base, 'writer');
   const other = await oauth(base, 'writer'); // Mesmo nome exibido, outro principal.
   const call = await context(writer.token);
   const alt = await context(other.token);
-  const staticNames = await names(await context(token));
   const expected = [...catalogTools, 'record_progress'];
   const visible = await names(call);
-  assert.equal(staticNames.size, 18);
-  assert.equal(visible.size, 22);
-  assert.deepEqual([...visible].filter((name) => !staticNames.has(name)).sort(), expected.sort());
-  assert.ok(expected.every((name) => !staticNames.has(name)));
+  assert.deepEqual(visible, new Set(expected));
+  assert.equal((await post(base, token, 'initialize', init)).status, 401);
 
   const id = randomUUID();
   const chat = 'https://chatgpt.com/g/g-p-0123456789abcdef0123456789abcdef-fixture/c/01234567-abcd-4123-a123-0123456789ab';
@@ -587,7 +600,18 @@ test('executor com OAuth PKCE grava checkpoints e relato para revisão local', {
   denied(await checkpoint(first, alt), 'RUN_NOT_AVAILABLE');
   denied(await checkpoint(first, call, randomUUID()), 'RUN_NOT_AVAILABLE');
   denied(await checkpoint(first), 'START_REQUIRED');
-  denied((await contextualTool(call, 'list_directory', { path: dir })).body.result, 'RUN_ACTIVE_ONLY_PILOT_TOOLS_ALLOWED');
+  const absentContext = {
+    start_run: { run_id: id }, list_plan_modules: { run_id: id }, record_progress: { run_id: id, progress: first },
+    finish_run: { run_id: id, result: { report_kind: 'executor', status: 'blocked', code: 'tool_error', summary: 'fixture' } },
+  };
+  const before = runCli(0, 'status', id);
+  for (const [name, args] of Object.entries(absentContext)) {
+    const refusal = (await tool(call, name, args)).body.result;
+    assert.deepEqual(refusal.structuredContent, { code: 'CONTEXT_REQUIRED', action: 'ASK_USER_FOR_CONTEXT' }, name);
+  }
+  assert.deepEqual(runCli(0, 'status', id), before);
+  const generic = (await contextualTool(call, 'list_directory', { path: dir })).body;
+  assert.match(generic.error?.message ?? generic.result?.content?.[0]?.text ?? '', /not found|not registered|unknown tool/i);
   ok((await contextualTool(call, 'start_run', { run_id: id })).body.result);
   denied((await contextualTool(call, 'list_plan_modules', { run_id: id })).body.result, 'RUN_KIND_MISMATCH');
   denied(await checkpoint({ ...first, seq: 2 }), 'PROGRESS_SEQUENCE');
@@ -629,8 +653,7 @@ test('executor com OAuth PKCE grava checkpoints e relato para revisão local', {
   await restart(false);
   const reconnected = await context(writer.token);
   const afterRestart = await names(reconnected);
-  assert.deepEqual([...afterRestart].filter((name) => !staticNames.has(name)).sort(), [...catalogTools].sort());
-  denied((await contextualTool(reconnected, 'list_directory', { path: dir })).body.result, 'RUN_ACTIVE_ONLY_PILOT_TOOLS_ALLOWED');
+  assert.deepEqual(afterRestart, new Set(catalogTools));
   denied((await contextualTool(reconnected, 'start_run', { run_id: id })).body.result, 'EXECUTOR_BRIDGE_DISABLED');
 
   for (const args of [['active'], ['status', id]]) {
@@ -657,7 +680,7 @@ test('executor com OAuth PKCE grava checkpoints e relato para revisão local', {
   assert.equal(JSON.parse(active.stdout), null);
   assert.deepEqual(JSON.parse(cli(flagOff, 'status', id).stdout), released);
   assert.equal(released.releaseCode, 'operator_reconciled');
-  assert.equal((await contextualTool(reconnected, 'list_directory', { path: dir })).body.result.isError, undefined);
+  assert.deepEqual(await names(reconnected), new Set(catalogTools));
 
   const next = cli(catalogInput, ...catalogArgs);
   assert.equal(next.status, 0, next.stderr);

@@ -55,7 +55,6 @@ const runData = pilotDirectory && pilotModule ? pilotModule.privateRunDirectory(
 const DATA_DIR = pilotOnly && runData ? runData : legacyDataDir;
 const pilot = runData && pilotModule ? pilotModule.openRunStore(path.join(runData, "runs.sqlite"), Date.now, { executorBridge }) : undefined;
 if (pilotOnly) process.env.MCP_AUDIT_LOG_PATH = path.join(DATA_DIR, "audit.jsonl");
-const generalInFlight = new Map<string, number>();
 function isReservedWriter(clientId: string | undefined, type: AuthContext["type"] | undefined): boolean {
   return Boolean(sharedPilot && pilot && clientId && type === "oauth" && pilot.writerIsReserved(clientId));
 }
@@ -105,7 +104,7 @@ const reservationGuidance = "Pare e peça ao Xico uma reserva válida para o pil
 const directDiagnosticGuidance =
   "Para consulta direta, confirme com o usuário o objetivo, o repositório, o alvo e a ref quando aplicável. " +
   "Use um context_id fornecido ou confirmado pelo usuário, opaco e sem segredos. Se o escopo e o context_id já estiverem confirmados, reutilize-os sem perguntar. " +
-  "Sem reserva ativa para o cliente OAuth, use git_overview, search_code, read_file e read_files conforme a tarefa e passe o mesmo context_id em cada chamada.";
+  "Para diagnóstico, use git_overview, search_code, read_file e read_files conforme a tarefa e passe o mesmo context_id em cada chamada.";
 const toolContextRecovery = {
   CONTEXT_REQUIRED: {
     action: "ASK_USER_FOR_CONTEXT",
@@ -146,8 +145,7 @@ function refuseToolContext(code: ToolContextError) {
 
 /** Cria uma instancia do servidor MCP com todas as ferramentas registradas. */
 function buildServer(context: AuditRequestContext = {}): McpServer {
-  const hasRunTools = Boolean(pilot && (pilotOnly || context.authType === "oauth"));
-  const directDiagnostics = sharedPilot && hasRunTools;
+  const directDiagnostics = sharedPilot && context.authType === "oauth";
 
   const startInstructions = "start_run não cria reserva nem inicia consulta direta. Use somente o run_id fornecido pelo Xico para uma reserva válida. ";
   const runInstructions = startInstructions + (executorBridge
@@ -156,13 +154,11 @@ function buildServer(context: AuditRequestContext = {}): McpServer {
   const server = new McpServer(
     { name: "mcp-dev-agent", version: MCP_SERVER_VERSION },
     {
-      instructions: "Todas as ferramentas exigem context_id explícito em arguments, inclusive as do piloto. " +
-        "Ele não substitui autenticação nem run_id. A conexão e a descoberta do catálogo não executam ferramentas." +
+      instructions: "Todas as ferramentas exigem context_id explícito em arguments. " +
+        "Ele não substitui autenticação. A conexão e a descoberta do catálogo não executam ferramentas." +
         toolContextNotice + " Não invente um ID nem troque de ferramenta para contornar a recusa.\n" +
         (pilotOnly ? runInstructions + " Não execute comandos nem altere arquivos." :
-        (directDiagnostics ? runInstructions +
-          " O servidor restringe as ferramentas gerais enquanto houver reserva para o cliente OAuth. " +
-          directDiagnosticGuidance + "\n" : "") +
+        (directDiagnostics ? directDiagnosticGuidance + "\n" : "") +
         `Servidor de desenvolvimento na VM (${tools.length} ferramentas gerais). Use as ferramentas conforme a tarefa:\n` +
         "1. LOCALIZACAO E EXISTENCIA DE CAMINHOS: Para checar se 1 ou mais arquivos/diretorios existem (sem erro ENOENT), use stat_path (ou read_file com allow_missing=true). Use find_files para localizar arquivos ou worktrees por nome, substring ou glob, aceitando alternancia com '|' (ex.: pattern='sidebar', pattern='*inbox*|*media*|*.spec.ts', max_depth=1..10; tambem lista diretorios de topo correspondentes e busca automaticamente em .sdd/.superpowers) e list_directory (com pattern opcional para filtrar por nome/glob e max_depth de 1 a 4) para explorar a estrutura de pastas. Nunca use find/ls/test via run_command.\n" +
         "2. BUSCA EM CODIGO: Use SEMPRE search_code (ripgrep nativo) para buscar texto/regex dentro de arquivos. Passe o path mais especifico possivel (ex.: '/root/repos/app/src') e use fixed_strings=true ao buscar trechos literais com (), {}, [] ou $.\n" +
@@ -173,22 +169,21 @@ function buildServer(context: AuditRequestContext = {}): McpServer {
     },
   );
 
-  if (hasRunTools && pilot && pilotModule) {
+  // Keep the old workflow confined to a dedicated, OAuth-only pilot instance.
+  if (pilotOnly && pilot && pilotModule) {
     pilotModule.registerRunTools(server, pilot, context.clientId, async (tool, runId, extra, handle, rawContextId) => {
       // Não duplicar nomes de módulos, recibos nem texto do ChatGPT no log.
-      const waitingForGeneralCalls = Boolean(context.clientId && (generalInFlight.get(context.clientId) ?? 0) > 0);
       const resolved = resolveToolContext(context.contextId, rawContextId);
-      const meta = { tool, args: resolved.error || waitingForGeneralCalls ? {} : { run_id: runId },
+      const meta = { tool, args: resolved.error ? {} : { run_id: runId },
         clientId: context.clientId, contextId: resolved.contextId,
         sessionId: extra.sessionId, requestId: extra.requestId, remoteIp: context.remoteIp, startedAtMs: Date.now() };
-      const txId = monitor.startToolCall({ ...meta, admitted: !waitingForGeneralCalls && !resolved.error });
+      const txId = monitor.startToolCall({ ...meta, admitted: !resolved.error });
       if (resolved.error) {
         monitor.finishToolCall(txId, { error: resolved.error });
         await auditToolCall({ ...meta, error: resolved.error });
         return refuseToolContext(resolved.error);
       }
       try {
-        if (waitingForGeneralCalls) throw new pilotModule.RunPilotError("RUN_WAITING_FOR_GENERAL_CALLS");
         const content = handle();
         const auditResult = { content: [{ type: "text" as const, text: "Operação registrada no piloto." }] };
         monitor.finishToolCall(txId, { result: auditResult });
@@ -201,20 +196,17 @@ function buildServer(context: AuditRequestContext = {}): McpServer {
         if (error === "RUN_NOT_AVAILABLE") {
           const content = [
             { type: "text" as const, text: error },
-            { type: "text" as const, text: directDiagnostics
-              ? "Não invente nem reenvie o run_id. Se a tarefa for um piloto coordenado, pare e peça ao Xico uma reserva válida. " + directDiagnosticGuidance
-              : reservationGuidance },
+            { type: "text" as const, text: reservationGuidance },
           ];
           return {
             content,
             isError: true,
-            ...(directDiagnostics ? { structuredContent: { code: error, action: "CONFIRM_CONTEXT_OR_REQUEST_RESERVATION" } } : {}),
           };
         }
         return { content: [{ type: "text" as const, text: error }], isError: true };
       }
     }, { executorBridge, contextIdArgument, contextNotice: toolContextNotice });
-    if (pilotOnly) return server;
+    return server;
   }
 
   for (const { tool, config } of toolDescriptors) {
@@ -244,19 +236,14 @@ function buildServer(context: AuditRequestContext = {}): McpServer {
           startedAtMs,
         };
         const txId = monitor.startToolCall({ ...auditBase, admitted: !error });
-        const trackedClient = sharedPilot && context.authType === "oauth" ? resolvedClientId : undefined;
-        let admitted = false;
         try {
           if (error) {
             monitor.finishToolCall(txId, { error });
             // Negar sem guardar argumentos fornecidos pelo cliente.
             await auditToolCall({ ...auditBase, error });
             if (resolved.error) return refuseToolContext(resolved.error);
-            return { content: [{ type: "text" as const, text: error }], isError: true };
-          }
-          if (trackedClient) {
-            generalInFlight.set(trackedClient, (generalInFlight.get(trackedClient) ?? 0) + 1);
-            admitted = true;
+            return { content: [{ type: "text" as const, text: error }, { type: "text" as const,
+              text: "Uma reserva legada ainda bloqueia este cliente. Peça ao operador para reconciliar a reserva; não tente invocar ferramentas do piloto neste conector." }], isError: true };
           }
           const result = await tool.handler(handlerArgs);
           monitor.finishToolCall(txId, { result });
@@ -267,12 +254,6 @@ function buildServer(context: AuditRequestContext = {}): McpServer {
           await auditToolCall({ ...auditBase, error: err });
           const details = err instanceof Error ? err.stack ?? err.message : String(err);
           return { content: [{ type: "text" as const, text: `ERRO: ${details}` }], isError: true };
-        } finally {
-          if (trackedClient && admitted) {
-            const remaining = (generalInFlight.get(trackedClient) ?? 1) - 1;
-            if (remaining > 0) generalInFlight.set(trackedClient, remaining);
-            else generalInFlight.delete(trackedClient);
-          }
         }
       },
     );
@@ -918,5 +899,5 @@ app.listen(PORT, HOST, () => {
   console.log(`Painel de acompanhamento em tempo real: http://${HOST}:${PORT}/logs`);
   console.log(`OAuth: issuer ${PUBLIC_URL} | ${pilotOnly ? "piloto: somente access token OAuth" : "auth via token estatico OU access token OAuth"}`);
   const runTools = "start_run, list_plan_modules, finish_run" + (executorBridge ? ", record_progress" : "");
-  console.log(`Ferramentas: ${pilotOnly ? runTools : tools.map((t) => t.name).join(", ") + (sharedPilot ? "; somente OAuth: " + runTools : "")}`);
+  console.log(`Ferramentas: ${pilotOnly ? runTools : tools.map((t) => t.name).join(", ")}`);
 });

@@ -179,20 +179,26 @@ function record(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
+const unassignedToolRefusals = new Set(["CONTEXT_REQUIRED", "CONTEXT_INVALID", "CONTEXT_MISMATCH", "RUN_WAITING_FOR_GENERAL_CALLS"]);
+
 function auditLine(line: string, byRun: Map<string, Evidence>, snapshot: number) {
   const { event, tool, timestamp, version, client_id, args, result, error } = record(JSON.parse(line));
   if (typeof event !== "string") throw new Error();
   if (event !== "mcp.tool_call") return;
   if (typeof tool !== "string") throw new Error();
   if (!catalogTools.has(tool)) return;
-  const { run_id } = record(args);
-  if (typeof run_id !== "string" || (client_id !== null && typeof client_id !== "string") || typeof version !== "string" ||
+  if ((client_id !== null && typeof client_id !== "string") || typeof version !== "string" ||
     typeof timestamp !== "string") throw new Error();
   const at = Date.parse(timestamp);
   if (!Number.isFinite(at) || new Date(at).toISOString() !== timestamp) throw new Error();
   const summary = result === undefined ? undefined : record(result);
   if ((error !== undefined && typeof error !== "string") ||
     (summary ? typeof summary.is_error !== "boolean" || typeof summary.outcome !== "string" : error === undefined)) throw new Error();
+  const auditArgs = record(args);
+  // A refusal before the handler retains no attempted run ID and cannot be attributed to a task.
+  if (result === undefined && typeof error === "string" && unassignedToolRefusals.has(error) && Object.keys(auditArgs).length === 0) return;
+  const { run_id } = auditArgs;
+  if (typeof run_id !== "string") throw new Error();
   const evidence = byRun.get(run_id);
   if (!evidence) return;
   const row = evidence.attempt;

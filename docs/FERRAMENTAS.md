@@ -43,11 +43,15 @@ Para minimizar latência, evitar timeouts de proxy (Cloudflare/HTTP ~100s) e red
 
 ---
 
-### Contexto de consulta direta no OAuth compartilhado
+### Contexto obrigatório em todas as ferramentas
 
-O operador pode tornar o contexto obrigatório no servidor para clientes selecionados com `MCP_TRACKED_READ_CLIENT_IDS`. Se uma dessas quatro ferramentas responder `CONTEXT_REQUIRED`, a consulta não foi executada: peça um ID ao usuário, aguarde e use o mesmo ID na próxima chamada. Não faça a mesma leitura com outra ferramenta para contornar a recusa. Veja [como ativar leituras acompanhadas](./PILOTO-LUISY.md#ativar-leituras-acompanhadas-por-cliente-oauth).
+Em cada `tools/call`, informe `arguments.context_id`, inclusive em consultas, comandos, `poll_command`, leitura de saídas, alterações e ferramentas do piloto. A regra vale para OAuth e token estático, mesmo se a sessão já tiver contexto. O ID deve ser opaco, sem segredos, fornecido ou confirmado pelo usuário e reutilizado durante a tarefa. Use de 1 a 128 caracteres ASCII após aparar espaços: comece por letra ou dígito, seguido apenas de letras, dígitos ou `._~-`. `sem_contexto` é reservado.
 
-As descrições de `git_overview`, `search_code`, `read_file` e `read_files` no `tools/list` orientam quando usar cada ferramenta e como passar o mesmo `context_id` fornecido ou confirmado pelo usuário. O argumento é opcional para manter a compatibilidade e não está disponível no catálogo por token estático. As chamadas correlacionadas aparecem no histórico do painel e da auditoria; o ID não autentica o chat, não muda permissões e não cria uma tentativa supervisionada. Para erros de contexto e reserva, consulte o [fluxo de recuperação do LUISY](./PILOTO-LUISY.md#consulta-direta-no-oauth-compartilhado).
+Se ainda não houver ID confirmado, pergunte no mesmo turno: “Qual é o context_id desta tarefa?”. Aguarde a resposta; não invente um ID, não repita a chamada sem ele nem contorne por outra ferramenta. Se a resposta for `CONTEXT_REQUIRED` / `ASK_USER_FOR_CONTEXT`, a ferramenta não executou. Retome a mesma operação, mudando apenas o necessário para incluir o ID. Se a sessão tiver um contexto vinculado, a chamada ainda precisa enviar explicitamente aquele mesmo ID.
+
+As descrições em `tools/list` orientam o uso. O schema aceita a omissão somente para que o servidor possa devolver a recusa com instruções. OAuth e operações de protocolo que não invocam ferramentas (`initialize`, `tools/list`, ping e encerramento) não passam por essa guarda; isso não concede acesso a nenhuma ferramenta. `context_id` não autentica o chat, não muda permissões, não cria reserva e não substitui `run_id`.
+
+Exemplo de argumentos de `poll_command`: `{ "job_id": "<job_id retornado>", "wait_ms": 60000, "context_id": "tarefa-api-42" }`. Use o mesmo `context_id` que foi enviado a `start_command`. Veja também [recuperação e reserva no LUISY](./PILOTO-LUISY.md#consulta-direta-no-oauth-compartilhado).
 
 ## Convenções de path
 

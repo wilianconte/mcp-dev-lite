@@ -118,6 +118,9 @@ test('uses verified logical tasks and reconciles retained invocations from the n
   await log('start_run', failed, 14_000, { clientId: undefined });
   await log('read_file', failed, 14_000);
   await log('start_run', unstarted, 15_000);
+  for (const error of ['CONTEXT_REQUIRED', 'CONTEXT_INVALID', 'CONTEXT_MISMATCH', 'RUN_WAITING_FOR_GENERAL_CALLS']) {
+    await log('start_run', failed, 15_001, { args: {}, result: undefined, error });
+  }
 
   const legacy = cli(dir, 'kpis');
   assert.equal(json(legacy).byVersion[0].rates.acceptedPerRun, 1 / 3);

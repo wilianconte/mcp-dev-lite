@@ -13,10 +13,10 @@ test('expurgo simula, preserva os registros retidos e e idempotente nas duas ger
   }) + '\n';
   try {
     const remove = row('1.5.4') + row(undefined, '2026-11-01T00:00:00Z');
-    const keep = row('1.5.15') + row('1.5.14') + row('1.5.13') + row('1.5.12') + row('1.5.11') + row('1.5.10') + row('1.5.9') + row('1.5.5') + row('9.0.0') + row(undefined) + '{invalid}\n';
+    const keep = row('1.5.16') + row('1.5.15') + row('1.5.14') + row('1.5.13') + row('1.5.12') + row('1.5.11') + row('1.5.10') + row('1.5.9') + row('1.5.5') + row('9.0.0') + row(undefined) + '{invalid}\n';
     await writeFile(file, remove + keep);
     await writeFile(file + '.1', remove);
-    const expired = expiredAuditVersions(7);
+    const expired = expiredAuditVersions(8);
     const preview = await compactAuditFiles(file, expired, false);
     assert.deepEqual(preview.map(r => r.removed), [2, 2]);
     assert.equal(await readFile(file, 'utf8'), remove + keep);

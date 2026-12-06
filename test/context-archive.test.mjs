@@ -196,7 +196,7 @@ test('an admitted MCP call blocks a new archive and later calls run without clea
   assert.equal((await mcp('notifications/initialized')).response.status, 202);
   const pending = mcp('tools/call', { name: 'run_command', arguments: {
     command: 'while [ ! -f release ]; do sleep 0.05; done; printf archive-fixture-ok',
-    cwd: f.root, timeout_ms: 3000,
+    cwd: f.root, timeout_ms: 3000, context_id: ROW,
   } }, 2);
   try {
     let running = [];
@@ -216,7 +216,7 @@ test('an admitted MCP call blocks a new archive and later calls run without clea
   assert.equal((await f.write('archive', ROW)).status, 200);
   const flag = await archived(f);
   const next = await mcp('tools/call', { name: 'run_command', arguments: {
-    command: 'printf archive-fixture-next', cwd: f.root,
+    command: 'printf archive-fixture-next', cwd: f.root, context_id: ROW,
   } }, 3);
   assert.match(next.result.content[0].text, /archive-fixture-next/);
   assert.deepEqual(await archived(f), flag);

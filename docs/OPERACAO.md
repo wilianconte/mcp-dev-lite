@@ -29,7 +29,7 @@ Este documento é o runbook do `mcp-dev-agent`.
 | `MCP_AUDIT_STDERR` | Não | `true` | Envia eventos estruturados também para stderr/journald. |
 | `MCP_LOG_PROTOCOL_EVENTS` | Não | `false` | Quando `true`, inclui handshakes de protocolo (`mcp.initialize`, `mcp.sse_open`, `mcp.tools_list`) na lista de transações em `/logs`. |
 | `MCP_REQUIRE_CONTEXT_ID` | Não | `false` | No modo normal, exigir ID de contexto no `initialize` somente depois de validar o cliente. |
-| `MCP_TRACKED_READ_CLIENT_IDS` | Não | vazio | No OAuth compartilhado, IDs exatos de clientes OAuth separados por vírgula para exigir contexto nas quatro ferramentas de leitura diagnóstica. Não muda o `initialize`, nem se aplica a tokens estáticos. |
+| `MCP_TRACKED_READ_CLIENT_IDS` / `MCP_TRACKED_TOOL_CLIENT_IDS` | — | — | Listas antigas, sem efeito. Todas as ferramentas exigem `arguments.context_id` válido, inclusive para token estático e ferramentas do piloto, independentemente da configuração do transporte. |
 | `MCP_RUN_PILOT_SHARED` | Não | `false` | Quando ativo com diretório privado, publica as três ferramentas para OAuth no mesmo `/mcp`. |
 | `MCP_RUN_PILOT_DATA_DIR` | Só no piloto | — | Ativa o modo isolado; ver [PILOTO-LUISY.md](./PILOTO-LUISY.md). |
 | `MCP_DATA_DIR` | Não | `./data` relativo ao projeto | Diretório base privado para estado OAuth, auditoria e outros estados locais. |

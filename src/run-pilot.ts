@@ -462,23 +462,27 @@ export type RunStore = ReturnType<typeof openRunStore>;
 
 export function registerRunTools(server: McpServer, store: RunStore, writer: string | undefined, call: (
   tool: string, runId: string, extra: { sessionId?: string; requestId: string | number }, handle: () => unknown,
-) => Promise<CallToolResult>, { executorBridge = false }: { executorBridge?: boolean } = {}): void {
+  rawContextId: unknown,
+) => Promise<CallToolResult>, { executorBridge = false, contextIdArgument, contextNotice }: {
+  executorBridge?: boolean; contextIdArgument: z.ZodOptional<z.ZodString>; contextNotice: string;
+}): void {
   const principal = () => writer ?? reject("RUN_NOT_AVAILABLE");
+  const contextField = { context_id: contextIdArgument };
   server.registerTool("start_run", {
-    description: "Registra o início da tentativa autorizada. Não cria reserva nem inicia consulta direta. Use somente o run_id fornecido pelo Xico para uma reserva válida.",
-    inputSchema: { run_id: runIdSchema },
+    description: "Registra o início da tentativa autorizada. Não cria reserva nem inicia consulta direta. Use somente o run_id fornecido pelo Xico para uma reserva válida." + contextNotice,
+    inputSchema: { run_id: runIdSchema, ...contextField },
   },
-    (args, extra) => call("start_run", args.run_id, extra, () => store.start(args.run_id, principal())));
-  server.registerTool("list_plan_modules", { description: "Lista os módulos EXECUTING no snapshot da tentativa e emite seu recibo.",
-    inputSchema: { run_id: runIdSchema } },
-    (args, extra) => call("list_plan_modules", args.run_id, extra, () => store.listModules(args.run_id, principal())));
+    (args, extra) => call("start_run", args.run_id, extra, () => store.start(args.run_id, principal()), args.context_id));
+  server.registerTool("list_plan_modules", { description: "Lista os módulos EXECUTING no snapshot da tentativa e emite seu recibo." + contextNotice,
+    inputSchema: { run_id: runIdSchema, ...contextField } },
+    (args, extra) => call("list_plan_modules", args.run_id, extra, () => store.listModules(args.run_id, principal()), args.context_id));
   if (executorBridge) server.registerTool("record_progress", {
-    description: "Registra um checkpoint do executor iniciado. Use a próxima sequência a partir de 1 e referências opacas.",
-    inputSchema: z.strictObject({ run_id: runIdSchema, progress: progressSchema }),
-  }, (args, extra) => call("record_progress", args.run_id, extra, () => store.progress(args.run_id, principal(), args.progress)));
-  server.registerTool("finish_run", { description: executorBridge
+    description: "Registra um checkpoint do executor iniciado. Use a próxima sequência a partir de 1 e referências opacas." + contextNotice,
+    inputSchema: z.strictObject({ run_id: runIdSchema, progress: progressSchema, ...contextField }),
+  }, (args, extra) => call("record_progress", args.run_id, extra, () => store.progress(args.run_id, principal(), args.progress), args.context_id));
+  server.registerTool("finish_run", { description: (executorBridge
     ? "Registra o resultado. No catálogo, envie o recibo da consulta e a lista completa. No executor, envie report_kind executor e um resumo de até 6000 bytes UTF-8."
-    : "Publica o resultado da tentativa. Envie somente após a consulta, com seu recibo e a lista completa.",
-    inputSchema: { run_id: runIdSchema, result: executorBridge ? bridgeFinishSchema : finishSchema } },
-    (args, extra) => call("finish_run", args.run_id, extra, () => store.finish(args.run_id, principal(), args.result)));
+    : "Publica o resultado da tentativa. Envie somente após a consulta, com seu recibo e a lista completa.") + contextNotice,
+    inputSchema: { run_id: runIdSchema, result: executorBridge ? bridgeFinishSchema : finishSchema, ...contextField } },
+    (args, extra) => call("finish_run", args.run_id, extra, () => store.finish(args.run_id, principal(), args.result), args.context_id));
 }

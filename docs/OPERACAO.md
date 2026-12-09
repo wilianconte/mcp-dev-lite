@@ -29,8 +29,9 @@ Este documento é o runbook do `mcp-dev-agent`.
 | `MCP_AUDIT_STDERR` | Não | `true` | Envia eventos estruturados também para stderr/journald. |
 | `MCP_LOG_PROTOCOL_EVENTS` | Não | `false` | Quando `true`, inclui handshakes de protocolo (`mcp.initialize`, `mcp.sse_open`, `mcp.tools_list`) na lista de transações em `/logs`. |
 | `MCP_REQUIRE_CONTEXT_ID` | Não | `false` | No modo normal, exigir ID de contexto no `initialize` somente depois de validar o cliente. |
-| `MCP_RUN_PILOT_SHARED` | Não | `false` | Quando ativo com diretório privado, publica as três ferramentas para OAuth no mesmo `/mcp`. |
-| `MCP_RUN_PILOT_DATA_DIR` | Só no piloto | — | Ativa o modo isolado; ver [PILOTO-EXECUCAO.md](./PILOTO-EXECUCAO.md). |
+| `MCP_TRACKED_READ_CLIENT_IDS` / `MCP_TRACKED_TOOL_CLIENT_IDS` | — | — | Listas antigas, sem efeito. Todas as ferramentas exigem `arguments.context_id` válido, inclusive para token estático e ferramentas do piloto, independentemente da configuração do transporte. |
+| `MCP_RUN_PILOT_SHARED` | Não | `false` | Compatibilidade com a base compartilhada legada. Preserva a guarda de reservas abertas, mas não publica ferramentas de piloto nem permite novas reservas pela CLI nesse modo. |
+| `MCP_RUN_PILOT_DATA_DIR` | Só no piloto ou compatibilidade legada | — | Diretório privado do histórico. Com a configuração compartilhada desligada, ativa o piloto dedicado; não desligue `MCP_RUN_PILOT_SHARED` na instância geral só para limpar o catálogo. Ver [PILOTO-EXECUCAO.md](./PILOTO-EXECUCAO.md). |
 | `MCP_DATA_DIR` | Não | `./data` relativo ao projeto | Diretório base privado para estado OAuth, auditoria e outros estados locais. |
 | `MCP_JOB_STORE_DIR` | Não | `/tmp/mcp-dev-agent-jobs` | Diretório privado para snapshots de jobs em segundo plano. |
 | `MCP_COMMAND_ENV_MODE` | Não | `full` | `full` preserva o ambiente do processo. `sanitized` remove variáveis com nomes de token, senha, segredo, chave, credencial, cookie ou autenticação. |
@@ -158,13 +159,43 @@ Por fim, faça um handshake MCP autenticado conforme o exemplo do README.
 ## Logs e Painel em Tempo Real (`/logs`)
 
 O servidor disponibiliza uma interface web em `/logs`. Ao abrir a rota no navegador sem sessão, o servidor redireciona para `/logs/login`, onde o operador informa o mesmo valor de `MCP_AUTH_TOKEN`. A validação ocorre no servidor e a sessão é mantida por cookie `HttpOnly` de 24 horas, renovado enquanto o painel estiver aberto. O token não é armazenado no navegador. Também é possível autenticar chamadas técnicas com `Authorization: Bearer`. O cookie permite que o `EventSource` do painel mantenha o SSE sem expor o Bearer ao JavaScript. O painel possui cinco abas principais:
-- **Contextos**: agrupamento por identificador de chat, status (`executando`, `ativo`, `ocioso`, `encerrado` ou `sem_contexto`), última atividade, sessões, chamadas e erros;
+- **Contextos**: agrupamento por identificador de chat, estado da atividade das ferramentas, idade da última atividade, janela restante, tempo ocioso, sessões, chamadas e erros;
 - **Conexões**: sessões MCP ativas, cliente conectado, IP, contadores de chamadas/erros e atividade em andamento;
 - **Transações (Logs em Tempo Real)**: stream SSE (`/logs/stream`) e histórico (`/logs/api`) com filtros de busca, status, ferramenta, sessão e modal de detalhes completos da requisição/resposta.
 - **Alertas**: watchdog configurável de inatividade com alerta sonoro e histórico de incidentes;
 - **KPI's**: massa crítica, scorecards, comparação de versões e diagnóstico agregado em `/logs/kpis`.
 
 O botão **Sair** envia `POST /logs/logout`, invalida a sessão em memória e redireciona para a tela de login.
+
+No cartão **Jobs e polling**, a proporção de esperas de pelo menos 60 s usa somente consultas com configuração conhecida: valor explícito ou o padrão de 60 s quando o argumento foi omitido. Falhas e consultas de encerramento não se aplicam; registros sem evidência suficiente são desconhecidos. `longWaitPolls` e `longWaitPollPct` usam esse denominador, detalhado em `polling.wait`. A duração p50/p95 mede a resposta das consultas com configuração e tempo observados (não o intervalo entre consultas nem o tempo total do job). Uma resposta rápida pode ter uma espera configurada longa. A janela não recebe aprovação automática com base na duração de espera.
+
+### Notas do candidato MCP Dev Lite 1.5.11
+
+- Um contexto nomeado fica `executando` enquanto houver uma chamada admitida em voo. Após a última conclusão, inclusive com erro, fica `ativo` até 299.999 ms e `ocioso` a partir de 300.000 ms. Antes da primeira atividade, aparece como `sem_atividade`. Sessões, heartbeats, tráfego de protocolo e recusas antes do handler deixam o relógio do contexto como estava. O navegador atualiza os tempos localmente a partir do relógio recebido do servidor.
+- O monitor protege em memória até 1.024 IDs nomeados por cinco minutos desde sua última conclusão admitida, com uma janela independente do buffer de transações. As chamadas em voo continuam visíveis, inclusive quando a janela está cheia. Se a janela lotar, a aba informa o total de conclusões sem proteção desde o início do processo. As vagas voltam a ficar disponíveis no vencimento. A presença de uma linha depois da janela depende do diagnóstico ainda disponível nas sessões e no histórico de transações. A retomada após reinício usa o histórico já disponível. **Arquivar** fica fora desta entrega.
+- Nos KPIs, `callOutcomes` usa todas as chamadas concluídas registradas como denominador e separa falhas de ferramenta, recusas esperadas e chamadas atendidas. `commandResults` usa todas as chamadas a `start_command` e `run_command` e inclui uma categoria para chamadas sem resultado de processo. Em `polling`, falhas de consulta e recusas usam todos os polls. `jobResults` usa os polls atendidos, incluindo respostas sem resultado de processo identificável. Cada resposta de poll é uma observação e o mesmo job pode aparecer várias vezes. As chaves legadas continuam disponíveis com seus critérios originais.
+- O painel abre em 1.5.11 e usa 1.5.10 como baseline. Sem eventos da versão nova, seus contadores começam em zero. O histórico retido mantém a versão original de cada evento. Ao reiniciar a mesma versão, os eventos já registrados recompõem os contadores.
+
+### MCP Dev Lite 1.5.12
+
+- O painel abre em 1.5.12, com 1.5.11 como baseline. Os KPIs operacionais mantêm suas fórmulas.
+- `task-kpis` é um relatório local somente leitura para tarefas do piloto de catálogo com identificação explícita. Não muda o painel nem os KPIs legados por reserva. Consulte `docs/PILOTO-EXECUCAO.md` para os limites do relatório.
+
+### MCP Dev Lite 1.5.13 — histórico por contexto
+
+- A janela padrão dos KPIs é 1.5.13, com 1.5.12 como baseline. O histórico por contexto recupera chamadas admitidas de qualquer versão ainda presente nos segmentos lidos.
+
+- Na aba **Contextos**, selecione um contexto nomeado para consultar suas últimas dez chamadas de ferramenta concluídas e as chamadas admitidas em andamento. A lista mostra horário, ferramenta, estado, resultado resumido e duração, sem argumentos, saídas ou detalhes de erro. O feed global de **Execucoes** continua separado e com os mesmos limites.
+- Cinco minutos desde a última conclusão admitida mudam o estado para `ocioso`, mas não removem o histórico. Em memória, o histórico tem até 1.024 contextos e descarta o contexto com a conclusão mais antiga quando o limite é atingido e chega outro contexto mais recente. O painel indica cobertura parcial. Tráfego de um contexto já retido não ocupa vagas de outro. As sessões e chamadas em voo não dependem desse histórico.
+- Ao reiniciar, o painel recompõe o histórico dos dois segmentos disponíveis na auditoria local (`audit.jsonl` e `.1`), na faixa já lida para hidratação. Não é um arquivo permanente: registros rotacionados fora desses segmentos ou expurgados pela política existente não podem ser recompostos. Os totais de uma linha recuperada podem refletir apenas as chamadas ainda observáveis, nunca uma contagem vitalícia.
+
+### MCP Dev Lite 1.5.14 — arquivamento de contextos
+
+- A janela padrão dos KPIs é 1.5.14, com 1.5.13 como referência.
+
+- Na aba **Contextos**, use **Arquivar** na linha desejada. Para consultá-la ou reverter a ação, abra **Arquivados** e use **Restaurar**. Não se pode arquivar `sem_contexto` nem um contexto com chamada admitida em andamento.
+- Arquivar só altera a visualização. Não encerra sessões, não bloqueia novas chamadas, não altera a aba **Execucoes** nem apaga a auditoria. Novas chamadas não removem a marca de arquivamento automaticamente. Se a auditoria já não contiver execuções retidas, o item arquivado continua consultável, mas restaurá-lo não recria o histórico.
+- O estado contém apenas ID e horário de arquivamento em `context-archives.json`, no diretório de dados do servidor. Sobrevive ao reinício e tem limite de 1.024 contextos, sem expurgo automático. O armazenamento requer instância única em Linux com `/proc/self/fd` e um sistema de arquivos que suporte sincronização de diretórios. Se o armazenamento estiver indisponível, a aba continua exibindo a telemetria e suspende as ações de arquivamento até a leitura voltar a funcionar. Inclua esse arquivo no backup se existir; um runtime anterior não o utiliza.
 
 Além disso, a aplicação escreve em stdout/stderr:
 

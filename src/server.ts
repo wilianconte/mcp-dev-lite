@@ -9,11 +9,13 @@ import {
   getOAuthProtectedResourceMetadataUrl,
 } from "@modelcontextprotocol/sdk/server/auth/router.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
+import { z } from "zod";
 import { tools } from "./tools.js";
 import { DevAgentOAuthProvider } from "./oauth.js";
 import { MCP_SERVER_VERSION, auditLogPath, auditToolCall } from "./audit.js";
 import { compactAuditFiles, configuredExpiredVersions } from "./audit-retention.js";
 import { McpMonitor, renderMonitorLoginHtml } from "./monitor.js";
+import { ContextArchiveStore, isNamedContextId } from "./context-archive.js";
 
 const PORT = Number(process.env.PORT ?? 3000);
 const HOST = process.env.HOST ?? "0.0.0.0";
@@ -27,7 +29,9 @@ const REQUIRE_CONTEXT_ID = process.env.MCP_REQUIRE_CONTEXT_ID?.toLowerCase() ===
 const pilotDirectory = process.env.MCP_RUN_PILOT_DATA_DIR?.trim();
 const sharedPilot = process.env.MCP_RUN_PILOT_SHARED?.toLowerCase() === "true";
 const pilotOnly = Boolean(pilotDirectory) && !sharedPilot;
+const executorBridge = process.env.MCP_EXECUTOR_BRIDGE === "true";
 if (sharedPilot && !pilotDirectory) throw new Error("RUN_PILOT_SHARED_REQUIRES_DATA_DIR");
+if (executorBridge && !pilotDirectory) throw new Error("EXECUTOR_BRIDGE_REQUIRES_RUN_PILOT_DATA_DIR");
 
 if (!AUTH_TOKEN) {
   console.error(
@@ -49,9 +53,8 @@ if (pilotDirectory && (!path.isAbsolute(pilotDirectory) || path.normalize(pilotD
 }
 const runData = pilotDirectory && pilotModule ? pilotModule.privateRunDirectory(pilotDirectory) : undefined;
 const DATA_DIR = pilotOnly && runData ? runData : legacyDataDir;
-const pilot = runData && pilotModule ? pilotModule.openRunStore(path.join(runData, "runs.sqlite")) : undefined;
+const pilot = runData && pilotModule ? pilotModule.openRunStore(path.join(runData, "runs.sqlite"), Date.now, { executorBridge }) : undefined;
 if (pilotOnly) process.env.MCP_AUDIT_LOG_PATH = path.join(DATA_DIR, "audit.jsonl");
-const generalInFlight = new Map<string, number>();
 function isReservedWriter(clientId: string | undefined, type: AuthContext["type"] | undefined): boolean {
   return Boolean(sharedPilot && pilot && clientId && type === "oauth" && pilot.writerIsReserved(clientId));
 }
@@ -66,6 +69,8 @@ await monitor.hydrateFromAuditFile(auditPath);
 
 const oauthProvider = new DevAgentOAuthProvider(DATA_DIR, APPROVAL_PASSWORD, monitor);
 const mcpUrl = new URL("/mcp", PUBLIC_URL);
+const contextArchives = new ContextArchiveStore(DATA_DIR);
+const contextArchivesRoute = /^\/logs\/context-archives\/?$/i;
 
 interface AuditRequestContext {
   remoteIp?: string;
@@ -84,32 +89,101 @@ const toolDescriptors = tools.map((tool) => ({
   },
 }));
 
+const diagnosticToolGuidance = new Map([
+  ["git_overview", "verificar branch e commit do alvo antes de avaliar a implementação"],
+  ["search_code", "localizar evidências de implementação e testes no repositório"],
+  ["read_file", "conferir um arquivo conhecido ou um trecho com números de linha"],
+  ["read_files", "conferir vários arquivos ou várias faixas relacionadas em uma chamada"],
+]);
+// The operation requires an ID; SDK-level optionality lets the handler return actionable recovery.
+const contextIdArgument = z.string().optional().describe(
+  "Obrigatório em cada chamada: ID opaco e sem segredos, fornecido ou confirmado pelo usuário. Reutilize o mesmo ID durante a tarefa.",
+);
+const toolContextNotice = " context_id é obrigatório em cada chamada, mesmo com sessão vinculada. Use o mesmo ID opaco fornecido ou confirmado pelo usuário. Sem ID, retorna CONTEXT_REQUIRED sem executar. Se não souber o ID, pergunte «Qual é o context_id desta tarefa?» e aguarde antes de retomar a mesma operação.";
+const reservationGuidance = "Pare e peça ao Xico uma reserva válida para o piloto.";
+const directDiagnosticGuidance =
+  "Para consulta direta, confirme com o usuário o objetivo, o repositório, o alvo e a ref quando aplicável. " +
+  "Use um context_id fornecido ou confirmado pelo usuário, opaco e sem segredos. Se o escopo e o context_id já estiverem confirmados, reutilize-os sem perguntar. " +
+  "Para diagnóstico, use git_overview, search_code, read_file e read_files conforme a tarefa e passe o mesmo context_id em cada chamada.";
+const toolContextRecovery = {
+  CONTEXT_REQUIRED: {
+    action: "ASK_USER_FOR_CONTEXT",
+    guidance: "A ferramenta não foi executada. Se ainda não houver um ID confirmado, neste turno, pergunte ao usuário: «Qual é o context_id desta tarefa?» Peça um ID sem segredos e aguarde a resposta, sem repetir a chamada e sem trocar de ferramenta. Depois, retome a mesma chamada com o context_id fornecido e reutilize esse ID nas próximas chamadas da tarefa. Se o ID já foi confirmado nesta conversa, use-o sem perguntar de novo. Não invente um ID.",
+  },
+  CONTEXT_INVALID: {
+    action: "CORRECT_TOOL_CONTEXT",
+    guidance: "Confirme com o usuário um context_id válido e corrija o argumento da ferramenta. Use um ID opaco, sem segredos, de 1 a 128 caracteres: comece com letra ASCII ou dígito e use apenas letras ASCII, dígitos ou ._~-. Não use sem_contexto.",
+  },
+  CONTEXT_MISMATCH: {
+    action: "MATCH_OR_REOPEN_CONTEXT",
+    guidance: "Informe explicitamente o context_id confirmado que corresponde à sessão. Para trabalhar em outro contexto, confirme-o com o usuário e abra uma nova sessão MCP; não omita o argumento nem reatribua a sessão existente.",
+  },
+};
+
+type ToolContextError = keyof typeof toolContextRecovery;
+
+function resolveToolContext(bound: string | undefined, raw: unknown): { contextId?: string; error?: ToolContextError } {
+  if (raw === undefined) return { error: "CONTEXT_REQUIRED" };
+  const requested = normalizeContextId(raw);
+  if (!requested) return { error: "CONTEXT_INVALID" };
+  if (bound && requested !== bound) return { error: "CONTEXT_MISMATCH" };
+  return { contextId: requested };
+}
+
+function refuseToolContext(code: ToolContextError) {
+  const { action, guidance } = toolContextRecovery[code];
+  // Some connectors expose only the first text item. Put the recovery action there.
+  const content = code === "CONTEXT_REQUIRED"
+    ? [{ type: "text" as const, text: `${code}: ${guidance}` }]
+    : [{ type: "text" as const, text: code }, { type: "text" as const, text: guidance }];
+  return {
+    content,
+    isError: true,
+    structuredContent: { code, action },
+  };
+}
+
 /** Cria uma instancia do servidor MCP com todas as ferramentas registradas. */
 function buildServer(context: AuditRequestContext = {}): McpServer {
-  const hasRunTools = Boolean(pilot && (pilotOnly || context.authType === "oauth"));
+  const directDiagnostics = sharedPilot && context.authType === "oauth";
+
+  const startInstructions = "start_run não cria reserva nem inicia consulta direta. Use somente o run_id fornecido pelo Xico para uma reserva válida. ";
+  const runInstructions = startInstructions + (executorBridge
+    ? "No catálogo, use start_run, consulte list_plan_modules e finalize com finish_run. No executor, use start_run, record_progress e finalize com finish_run com report_kind executor."
+    : "Use start_run, depois list_plan_modules e por último finish_run.");
   const server = new McpServer(
     { name: "mcp-dev-agent", version: MCP_SERVER_VERSION },
     {
-      instructions: pilotOnly ? "Piloto de leitura com ID de execução. Use start_run, depois list_plan_modules e por último finish_run. Não execute comandos nem altere arquivos." :
-        (hasRunTools ? "Quando receber um run_id de piloto, use apenas start_run, list_plan_modules e finish_run. O servidor restringe as ferramentas gerais enquanto houver reserva para o cliente OAuth.\n" : "") +
+      instructions: "Todas as ferramentas exigem context_id explícito em arguments. " +
+        "Ele não substitui autenticação. A conexão e a descoberta do catálogo não executam ferramentas." +
+        toolContextNotice + " Não invente um ID nem troque de ferramenta para contornar a recusa.\n" +
+        (pilotOnly ? runInstructions + " Não execute comandos nem altere arquivos." :
+        (directDiagnostics ? directDiagnosticGuidance + "\n" : "") +
         `Servidor de desenvolvimento na VM (${tools.length} ferramentas gerais). Use as ferramentas conforme a tarefa:\n` +
         "1. LOCALIZACAO E EXISTENCIA DE CAMINHOS: Para checar se 1 ou mais arquivos/diretorios existem (sem erro ENOENT), use stat_path (ou read_file com allow_missing=true). Use find_files para localizar arquivos ou worktrees por nome, substring ou glob, aceitando alternancia com '|' (ex.: pattern='sidebar', pattern='*inbox*|*media*|*.spec.ts', max_depth=1..10; tambem lista diretorios de topo correspondentes e busca automaticamente em .sdd/.superpowers) e list_directory (com pattern opcional para filtrar por nome/glob e max_depth de 1 a 4) para explorar a estrutura de pastas. Nunca use find/ls/test via run_command.\n" +
         "2. BUSCA EM CODIGO: Use SEMPRE search_code (ripgrep nativo) para buscar texto/regex dentro de arquivos. Passe o path mais especifico possivel (ex.: '/root/repos/app/src') e use fixed_strings=true ao buscar trechos literais com (), {}, [] ou $.\n" +
-        "3. LEITURA DE ARQUIVOS: Para 1 arquivo use read_file (use allow_missing=true se o arquivo puder nao existir); para varios arquivos ou faixas use read_files. Passe offset/limit quando conhecer as linhas. Se uma secao tiver previa parcial, use read_command_output com o artifact_id do lote e o offset/limit da secao.\n" +
-        "4. EDICAO DE ARQUIVOS: Agrupe trechos independentes conhecidos do mesmo arquivo com multi_edit_file e use contexto unico. Se falhar, releia o trecho indicado e reenvie o lote completo corrigido. Use edit_file para um trecho ou quando a proxima mudanca depender do resultado. Para criar/sobrescrever o arquivo inteiro use write_file.\n" +
-        "5. COMANDOS CURTOS VS LONGOS: Para raiz, branch, HEAD e estado dos arquivos use git_overview (diff_summary para estatisticas). Use run_command para operacoes rapidas como git diff detalhado ou gh pr view. Para builds, suites de teste, deploys, instalacoes, gh run watch (use 'gh run watch <id> --interval 15'), pipelines encadeados (lint && build && test) ou invocacao de subagentes CLI (agy), use SEMPRE start_command seguido de poll_command passando offset=next_offset da chamada anterior e wait_ms=60000..180000 (use 120000..180000 para agy, vitest, playwright, gh run watch e builds longos) para aguardar apenas novas linhas (stdout/stderr) sem polling excessivo.\n" +
-        "6. SAIDAS GRANDES E IMAGENS: Saidas >30k chars geram artifact_id (retido por 24h) para leitura paginada via read_command_output. Para screenshots/imagens (PNG/JPEG/GIF/WebP), use read_image (ImageContent MCP nativo).",
+        "3. LEITURA DE ARQUIVOS: Para 1 arquivo use read_file (use allow_missing=true se o arquivo puder nao existir); para varios arquivos ou faixas use read_files. Passe offset/limit quando conhecer as linhas. Se uma secao tiver previa parcial, use read_command_output com o artifact_id do lote e o offset/limit da secao. Use as secoes validas e recupere apenas o item com falha. O sucesso da chamada nao garante o sucesso de cada item.\n" +
+        "4. EDICAO DE ARQUIVOS: Agrupe trechos independentes conhecidos do mesmo arquivo com multi_edit_file e use contexto unico. Se o lote falhar, nenhuma alteracao foi gravada. Corrija os blocos com falha usando as dicas retornadas se forem suficientes. Caso contrario, releia apenas as linhas afetadas. Reenvie o lote completo corrigido, incluindo os blocos validados. Use edit_file para um trecho ou quando a proxima mudanca depender do resultado. Para criar/sobrescrever o arquivo inteiro use write_file.\n" +
+        "5. COMANDOS CURTOS VS LONGOS: Para raiz, branch, HEAD e estado dos arquivos use git_overview (diff_summary para estatisticas). Use run_command para operacoes rapidas como git diff detalhado ou gh pr view. Para builds, suites de teste, deploys, instalacoes, gh run watch (use 'gh run watch <id> --interval 15'), pipelines encadeados (lint && build && test) ou invocacao de subagentes CLI (agy), use start_command. Consulte o status com poll_command so enquanto o ultimo status for running. Passe o job_id retornado, offset=next_offset e stderr_offset=next_stderr_offset quando presente, usando os cursores da resposta anterior. No poll_command, use wait_ms=60000..180000 (120000..180000 para agy, vitest, playwright, gh run watch e builds longos). Um status terminal de start_command ou poll_command encerra as consultas de status. Voce ainda pode recuperar a saida depois, se necessario.\n" +
+        "6. SAIDAS GRANDES E IMAGENS: Saidas >30k chars geram artifact_id (retido por 24h) para leitura paginada via read_command_output. Para screenshots/imagens (PNG/JPEG/GIF/WebP), use read_image (ImageContent MCP nativo)."),
     },
   );
 
-  if (hasRunTools && pilot && pilotModule) {
-    pilotModule.registerRunTools(server, pilot, context.clientId, async (tool, runId, extra, handle) => {
+  // Keep the old workflow confined to a dedicated, OAuth-only pilot instance.
+  if (pilotOnly && pilot && pilotModule) {
+    pilotModule.registerRunTools(server, pilot, context.clientId, async (tool, runId, extra, handle, rawContextId) => {
       // Não duplicar nomes de módulos, recibos nem texto do ChatGPT no log.
-      const meta = { tool, args: { run_id: runId }, clientId: context.clientId, contextId: context.contextId,
+      const resolved = resolveToolContext(context.contextId, rawContextId);
+      const meta = { tool, args: resolved.error ? {} : { run_id: runId },
+        clientId: context.clientId, contextId: resolved.contextId,
         sessionId: extra.sessionId, requestId: extra.requestId, remoteIp: context.remoteIp, startedAtMs: Date.now() };
-      const txId = monitor.startToolCall(meta);
+      const txId = monitor.startToolCall({ ...meta, admitted: !resolved.error });
+      if (resolved.error) {
+        monitor.finishToolCall(txId, { error: resolved.error });
+        await auditToolCall({ ...meta, error: resolved.error });
+        return refuseToolContext(resolved.error);
+      }
       try {
-        if (context.clientId && (generalInFlight.get(context.clientId) ?? 0) > 0) throw new pilotModule.RunPilotError("RUN_WAITING_FOR_GENERAL_CALLS");
         const content = handle();
         const auditResult = { content: [{ type: "text" as const, text: "Operação registrada no piloto." }] };
         monitor.finishToolCall(txId, { result: auditResult });
@@ -119,56 +193,59 @@ function buildServer(context: AuditRequestContext = {}): McpServer {
         const error = e instanceof pilotModule.RunPilotError ? e.message : "RUN_PILOT_INTERNAL_ERROR";
         monitor.finishToolCall(txId, { error });
         await auditToolCall({ ...meta, error });
+        if (error === "RUN_NOT_AVAILABLE") {
+          const content = [
+            { type: "text" as const, text: error },
+            { type: "text" as const, text: reservationGuidance },
+          ];
+          return {
+            content,
+            isError: true,
+          };
+        }
         return { content: [{ type: "text" as const, text: error }], isError: true };
       }
-    });
-    if (pilotOnly) return server;
+    }, { executorBridge, contextIdArgument, contextNotice: toolContextNotice });
+    return server;
   }
 
   for (const { tool, config } of toolDescriptors) {
+    const guidance = directDiagnostics ? diagnosticToolGuidance.get(tool.name) : undefined;
+
     server.registerTool(
       tool.name,
-      config,
+      {
+        ...config,
+        description: config.description + (guidance ? ` Para consulta direta, use esta ferramenta para ${guidance}.` : "") + toolContextNotice,
+        inputSchema: { ...config.inputSchema, context_id: contextIdArgument },
+      },
       async (args: Record<string, unknown>, extra) => {
         const startedAtMs = Date.now();
         const resolvedClientId = context.clientId ?? extra.authInfo?.clientId;
-        const blocked = isReservedWriter(resolvedClientId, context.authType);
-        const auditArgs = blocked ? {} : args;
-        const txId = monitor.startToolCall({
-          tool: tool.name,
-          args: auditArgs,
-          contextId: context.contextId,
-          sessionId: extra.sessionId,
-          requestId: extra.requestId,
-          clientId: resolvedClientId,
-          remoteIp: context.remoteIp,
-          startedAtMs,
-        });
+        const { context_id: rawContextId, ...handlerArgs } = args;
+        const resolved = resolveToolContext(context.contextId, rawContextId);
+        const error = resolved.error ?? (isReservedWriter(resolvedClientId, context.authType) ? "RUN_ACTIVE_ONLY_PILOT_TOOLS_ALLOWED" : undefined);
         const auditBase = {
           tool: tool.name,
-          args: auditArgs,
+          args: error ? {} : handlerArgs,
           sessionId: extra.sessionId,
           requestId: extra.requestId,
           clientId: resolvedClientId,
-          contextId: context.contextId,
+          contextId: resolved.contextId,
           remoteIp: context.remoteIp,
           startedAtMs,
         };
-        const trackedClient = sharedPilot && context.authType === "oauth" ? resolvedClientId : undefined;
-        let admitted = false;
+        const txId = monitor.startToolCall({ ...auditBase, admitted: !error });
         try {
-          if (blocked) {
-            const error = "RUN_ACTIVE_ONLY_PILOT_TOOLS_ALLOWED";
+          if (error) {
             monitor.finishToolCall(txId, { error });
             // Negar sem guardar argumentos fornecidos pelo cliente.
             await auditToolCall({ ...auditBase, error });
-            return { content: [{ type: "text" as const, text: error }], isError: true };
+            if (resolved.error) return refuseToolContext(resolved.error);
+            return { content: [{ type: "text" as const, text: error }, { type: "text" as const,
+              text: "Uma reserva legada ainda bloqueia este cliente. Peça ao operador para reconciliar a reserva; não tente invocar ferramentas do piloto neste conector." }], isError: true };
           }
-          if (trackedClient) {
-            generalInFlight.set(trackedClient, (generalInFlight.get(trackedClient) ?? 0) + 1);
-            admitted = true;
-          }
-          const result = await tool.handler(args);
+          const result = await tool.handler(handlerArgs);
           monitor.finishToolCall(txId, { result });
           await auditToolCall({ ...auditBase, result });
           return result;
@@ -177,12 +254,6 @@ function buildServer(context: AuditRequestContext = {}): McpServer {
           await auditToolCall({ ...auditBase, error: err });
           const details = err instanceof Error ? err.stack ?? err.message : String(err);
           return { content: [{ type: "text" as const, text: `ERRO: ${details}` }], isError: true };
-        } finally {
-          if (trackedClient && admitted) {
-            const remaining = (generalInFlight.get(trackedClient) ?? 1) - 1;
-            if (remaining > 0) generalInFlight.set(trackedClient, remaining);
-            else generalInFlight.delete(trackedClient);
-          }
         }
       },
     );
@@ -216,7 +287,7 @@ const smallJsonParser = express.json({ limit: "256kb" });
 const MCP_REQUEST_BODY_LIMIT = pilotOnly ? "32kb" : process.env.MCP_REQUEST_BODY_LIMIT?.trim() || "16mb";
 const mcpJsonParser = express.json({ limit: MCP_REQUEST_BODY_LIMIT });
 app.use((req, res, next) => {
-  if (req.path === "/mcp") return next();
+  if (req.path === "/mcp" || (req.method === "POST" && contextArchivesRoute.test(req.path))) return next();
   return smallJsonParser(req, res, next);
 });
 
@@ -411,7 +482,11 @@ async function requireMonitorAuth(req: Request, res: Response, next: NextFunctio
       return;
     }
   }
-  if (await checkMonitorAuth(req, res)) next();
+  const auth = await checkMonitorAuth(req, res);
+  if (auth) {
+    res.locals.monitorAuth = auth;
+    next();
+  }
 }
 
 const monitorFormParser = express.urlencoded({ extended: false, limit: "8kb" });
@@ -461,7 +536,53 @@ app.post("/logs/logout", (req: Request, res: Response) => {
 });
 
 const monitorRouter = express.Router();
+monitorRouter.all(contextArchivesRoute, (_req, res, next) => {
+  res.setHeader("Cache-Control", "no-store");
+  next();
+});
 monitorRouter.use("/logs", requireMonitorAuth);
+monitorRouter.get(contextArchivesRoute, (_req, res) => {
+  try {
+    res.json({ archived: contextArchives.list() });
+  } catch {
+    res.status(503).json({ error: "Arquivo de contextos indisponível." });
+  }
+});
+const archiveJsonParser = express.json({ limit: "1kb", inflate: false });
+const archiveOrigin = new URL(PUBLIC_URL).origin;
+monitorRouter.post(contextArchivesRoute, (req, res, next) => {
+  const auth = res.locals.monitorAuth as AuthContext;
+  if (auth.type !== "static" || req.headers.origin !== archiveOrigin) {
+    res.status(403).json({ error: "A alteração exige operador e origem autorizada." });
+    return;
+  }
+  if (!req.is("application/json")) {
+    res.status(415).json({ error: "Envie a alteração em JSON." });
+    return;
+  }
+  archiveJsonParser(req, res, (error?: { status?: number }) => {
+    if (error) {
+      res.status(error.status === 415 ? 415 : 400).json({ error: "Corpo JSON inválido ou acima do limite." });
+      return;
+    }
+    next();
+  });
+}, (req, res) => {
+  const { action, context_id: id } = req.body ?? {};
+  if ((action !== "archive" && action !== "restore") || !isNamedContextId(id) || Object.keys(req.body).length !== 2) {
+    res.status(400).json({ error: "Ação ou contexto inválido." });
+    return;
+  }
+  try {
+    const result = monitor.updateContextArchive(contextArchives, action, id);
+    if (result === "unknown") res.status(404).json({ error: "Contexto desconhecido." });
+    else if (result === "running") res.status(409).json({ error: "Este contexto tem uma chamada em andamento." });
+    else if (result === "capacity") res.status(409).json({ error: "O limite de contextos arquivados foi atingido." });
+    else res.json({ ok: true });
+  } catch {
+    res.status(503).json({ error: "Arquivo de contextos indisponível." });
+  }
+});
 monitorRouter.use(monitor.router());
 app.use(monitorRouter);
 
@@ -471,9 +592,33 @@ const transportContexts = new Map<string, { contextId?: string; principal: AuthC
 const CONTEXT_META_KEY = "com.criaelo/mcp-context-id";
 const CONTEXT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$/;
 
+const contextErrors = {
+  CONTEXT_REQUIRED: {
+    message: "Identificador de contexto obrigatorio.",
+    action: "CONFIGURE_INITIALIZE_CONTEXT",
+    guidance: "Configure o transporte do cliente MCP para enviar um context_id opaco e sem segredos no initialize via X-MCP-Context-Id ou params._meta[\"com.criaelo/mcp-context-id\"].",
+  },
+  CONTEXT_INVALID: {
+    message: "Identificador de contexto invalido.",
+    action: "CORRECT_TRANSPORT_CONTEXT",
+    guidance: "Corrija o context_id nos metadados do transporte MCP. Use de 1 a 128 caracteres ASCII: comece com letra ou dígito e use apenas letras, dígitos ou ._~-. O valor sem_contexto é reservado. Se usar cabeçalho e _meta, informe o mesmo valor em ambos.",
+  },
+  CONTEXT_MISMATCH: {
+    message: "O identificador de contexto nao corresponde a sessao MCP.",
+    action: "REOPEN_SESSION_WITH_CONTEXT",
+    guidance: "Para outro contexto, reabra a sessão MCP com o contexto desejado nos metadados do initialize. Não tente reatribuir o contexto da sessão existente.",
+  },
+};
+
 interface ContextInput {
   value?: string;
-  error?: string;
+  error?: "CONTEXT_INVALID";
+}
+
+function normalizeContextId(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const value = raw.trim();
+  return value !== "sem_contexto" && CONTEXT_ID_PATTERN.test(value) ? value : undefined;
 }
 
 function readContextInput(req: Request, body?: Record<string, unknown>): ContextInput {
@@ -487,20 +632,18 @@ function readContextInput(req: Request, body?: Record<string, unknown>): Context
   const rawHeader = Array.isArray(headerValue) ? headerValue[0] : headerValue;
   const supplied = [metaValue, rawHeader].filter((value) => value !== undefined);
   if (supplied.length === 0) return {};
-  if (supplied.some((value) => typeof value !== "string")) {
-    return { error: "Identificador de contexto invalido." };
+  const [value, ...others] = supplied.map(normalizeContextId);
+  if (!value || others.some((other) => other !== value)) {
+    return { error: "CONTEXT_INVALID" };
   }
-  const values = supplied.map((value) => (value as string).trim());
-  if (new Set(values).size !== 1 || values[0] === "sem_contexto" || !CONTEXT_ID_PATTERN.test(values[0])) {
-    return { error: "Identificador de contexto invalido." };
-  }
-  return { value: values[0] };
+  return { value };
 }
 
-function sendContextError(res: Response, id: unknown, message: string): void {
+function sendContextError(res: Response, id: unknown, code: keyof typeof contextErrors): void {
+  const { message, action, guidance } = contextErrors[code];
   res.status(400).json({
     jsonrpc: "2.0",
-    error: { code: -32602, message },
+    error: { code: -32602, message, data: { code, action, guidance } },
     id: typeof id === "string" || typeof id === "number" ? id : null,
   });
 }
@@ -565,7 +708,7 @@ app.post(
 
     if (!transport && isInitializeRequest(req.body)) {
       if (contextInput.error || (!pilotOnly && REQUIRE_CONTEXT_ID && !contextInput.value)) {
-        sendContextError(res, (req.body as { id?: unknown })?.id, contextInput.error ?? "Identificador de contexto obrigatorio.");
+        sendContextError(res, (req.body as { id?: unknown })?.id, contextInput.error ?? "CONTEXT_REQUIRED");
         return;
       }
       const contextId = contextInput.value;
@@ -639,7 +782,7 @@ app.post(
       }
       const boundContextId = sessionId ? transportContexts.get(sessionId)?.contextId : undefined;
       if (contextInput.value && contextInput.value !== boundContextId) {
-        sendContextError(res, req.body?.id, "O identificador de contexto nao corresponde a sessao MCP.");
+        sendContextError(res, req.body?.id, "CONTEXT_MISMATCH");
         return;
       }
       monitor.touchSession(sessionId, { remoteIp: req.ip, clientId: auth.clientId });
@@ -755,5 +898,6 @@ app.listen(PORT, HOST, () => {
   console.log(`MCP dev-agent ouvindo em http://${HOST}:${PORT}/mcp`);
   console.log(`Painel de acompanhamento em tempo real: http://${HOST}:${PORT}/logs`);
   console.log(`OAuth: issuer ${PUBLIC_URL} | ${pilotOnly ? "piloto: somente access token OAuth" : "auth via token estatico OU access token OAuth"}`);
-  console.log(`Ferramentas: ${pilotOnly ? "start_run, list_plan_modules, finish_run" : tools.map((t) => t.name).join(", ") + (sharedPilot ? "; somente OAuth: start_run, list_plan_modules, finish_run" : "")}`);
+  const runTools = "start_run, list_plan_modules, finish_run" + (executorBridge ? ", record_progress" : "");
+  console.log(`Ferramentas: ${pilotOnly ? runTools : tools.map((t) => t.name).join(", ")}`);
 });

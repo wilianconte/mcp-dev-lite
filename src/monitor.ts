@@ -13,18 +13,33 @@ import {
   type ToolOutcome,
   type ToolResultSummary,
 } from "./audit.js";
-import { getInternalCacheStats, type InternalCacheAndControlStats } from "./tools.js";
+import { getInternalCacheStats, POLL_COMMAND_DEFAULT_WAIT_MS, POLL_COMMAND_MAX_WAIT_MS, type InternalCacheAndControlStats } from "./tools.js";
+import { isNamedContextId, type ArchiveAction, type ContextArchiveStore } from "./context-archive.js";
 
 const DEFAULT_MAX_TRANSACTIONS = 500;
 const MAX_RECENT_CLOSED_SESSIONS = 50;
+const MAX_SESSION_CONTEXT_OVERRIDES = 64;
 const SSE_HEARTBEAT_MS = 15_000;
 const MAX_HYDRATE_KPI_BYTES = 25 * 1024 * 1024;
 const MAX_KPI_ENTRIES = 50_000;
 const CONTEXT_IDLE_TTL_MS = 5 * 60 * 1000;
+const MAX_RECENT_CONTEXTS = 1024;
+const MAX_CONTEXT_EXECUTIONS = 10;
+const CONTEXT_OUTCOMES = new Set<ToolOutcome>([
+  "success", "tool_error", "command_nonzero_exit", "timeout", "killed", "output_limit", "running",
+]);
 
 const CURRENT_KPI_WINDOW = `v${MCP_SERVER_VERSION}`;
 const BASELINE_KPI_WINDOW = `v${previousVersion}`;
 const historicalKpiPeriods = new Map(Array.from(releasePeriods).filter(([v]) => !configuredExpiredVersions.has(v)));
+// Defaults checked against src/tools.ts in f198b22, 8b0e916, e1013fe, b3df999 and a6da389 respectively.
+const HISTORICAL_POLL_DEFAULTS = new Map([["1.4.6", 60_000], ["1.5.13", 60_000], ["1.5.14", 60_000], ["1.5.15", 60_000], ["1.5.16", 60_000]]);
+const HANDLED_POLL_OUTCOMES = new Set<unknown>(["success", "running", "command_nonzero_exit", "timeout", "killed", "output_limit"]);
+
+type PollWaitSource = "defaulted" | "explicitShort" | "explicitLong" | "notApplicable" | "unknown";
+type PollWaitCoverage = Record<PollWaitSource, number> & {
+  responseDurationMs: { n: number; p50: number | null; p95: number | null };
+};
 
 export type KpiErrorKind =
   | "multiple_occurrences"
@@ -45,13 +60,16 @@ export interface KpiCallEntry {
   isError: boolean;
   outcome: ToolOutcome;
   jobOutcome?: ToolOutcome;
+  observedProcessOutcome?: ToolOutcome;
+  expectedRefusal: boolean;
   errorKind?: KpiErrorKind;
   errorMsg?: string;
   textChars: number;
   targetPath?: string;
   targetPaths?: string[];
   batchCount?: number;
-  waitMs?: number;
+  pollWaitSource?: PollWaitSource;
+  pollResponseDurationMs?: number;
   hasIncrementalOffset?: boolean;
   autoCorrectedJobId?: boolean;
   compactedFrames?: number;
@@ -89,6 +107,17 @@ export interface KpiToolRow {
   p95Chars: number;
 }
 
+type ProcessResultCounts = {
+  calls: number;
+  success: number;
+  nonzero: number;
+  timeout: number;
+  running: number;
+  killed: number;
+  outputLimit: number;
+  unobserved: number;
+};
+
 export interface KpiWindowMetrics {
   windowKey: string;
   windowLabel: string;
@@ -104,6 +133,8 @@ export interface KpiWindowMetrics {
     successRatePct: number;
     errorRatePct: number;
   };
+  callOutcomes: { calls: number; toolFailures: number; expectedRefusals: number; handled: number };
+  commandResults: ProcessResultCounts;
   editing: {
     totalEdits: number;
     editFileCalls: number;
@@ -126,11 +157,15 @@ export interface KpiWindowMetrics {
     startCommandCalls: number;
     pollCommandCalls: number;
     pollErrors: number;
+    lookupFailures: number;
+    expectedRefusals: number;
+    jobResults: ProcessResultCounts;
     nonzeroJobResults: number;
     pollSuccessPct: number;
     pollsPerJob: number;
     longWaitPolls: number;
     longWaitPollPct: number;
+    wait: PollWaitCoverage;
     incrementalOffsetPolls: number;
     incrementalOffsetPct: number;
     autoCorrectedJobIds: number;
@@ -243,6 +278,23 @@ function round2(val: number): number {
   return Math.round(val * 100) / 100;
 }
 
+function pollWaitSource(
+  args: Record<string, unknown> | undefined, result: ToolResultSummary | undefined, rawError: string, version: string,
+): PollWaitSource {
+  if (rawError || result?.is_error === true || result?.outcome === "tool_error" || args?.kill === true) return "notApplicable";
+  if (!args || (args.kill !== undefined && args.kill !== false)) return "unknown";
+  if (typeof result !== "object" || !result || Array.isArray(result) || result.is_error !== false ||
+    !HANDLED_POLL_OUTCOMES.has(result.outcome) ||
+    (result.job_outcome !== undefined && !HANDLED_POLL_OUTCOMES.has(result.job_outcome))) return "unknown";
+  const raw = args.wait_ms;
+  if (raw === undefined) {
+    const knownDefault = version === MCP_SERVER_VERSION ? POLL_COMMAND_DEFAULT_WAIT_MS : HISTORICAL_POLL_DEFAULTS.get(version);
+    return knownDefault === 60_000 ? "defaulted" : "unknown";
+  }
+  if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw < 0 || raw > POLL_COMMAND_MAX_WAIT_MS) return "unknown";
+  return raw >= 60_000 ? "explicitLong" : "explicitShort";
+}
+
 function buildKpiEntryFromAudit(parsed: Record<string, unknown>): KpiCallEntry | null {
   const tool = typeof parsed.tool === "string" ? parsed.tool : "";
   if (!tool) return null;
@@ -257,10 +309,15 @@ function buildKpiEntryFromAudit(parsed: Record<string, unknown>): KpiCallEntry |
     ? resultObj?.job_outcome ?? reportedOutcome
     : undefined;
   const outcome = jobOutcome ? "success" : reportedOutcome;
+  const processOutcome = jobOutcome ?? reportedOutcome;
+  const observedProcessOutcome = isCommandTool(tool) && outcome !== "tool_error" &&
+    (processOutcome !== "success" || resultObj?.exit_code === 0) ? processOutcome : undefined;
   const isError = outcome !== "success" && outcome !== "running" && outcome !== "killed";
   const timedOut = Boolean(resultObj?.timed_out);
   const textChars = typeof resultObj?.text_chars === "number" ? resultObj.text_chars : 0;
-  const args = (parsed.args && typeof parsed.args === "object" ? parsed.args : {}) as Record<string, unknown>;
+  const auditedArgs = parsed.args && typeof parsed.args === "object" && !Array.isArray(parsed.args)
+    ? parsed.args as Record<string, unknown> : undefined;
+  const args = auditedArgs ?? {};
 
   const targetPath = typeof args.path === "string" ? args.path : undefined;
   let targetPaths: string[] | undefined;
@@ -278,7 +335,9 @@ function buildKpiEntryFromAudit(parsed: Record<string, unknown>): KpiCallEntry |
   }
 
   const cmd = typeof args.command === "string" ? args.command.trim() : "";
-  const waitMs = typeof args.wait_ms === "number" ? args.wait_ms : undefined;
+  const pollWait = tool === "poll_command" ? pollWaitSource(auditedArgs, resultObj, rawError, version) : undefined;
+  const pollResponseDurationMs = pollWait !== undefined && pollWait !== "notApplicable" && pollWait !== "unknown" &&
+    typeof parsed.duration_ms === "number" && Number.isFinite(parsed.duration_ms) && parsed.duration_ms >= 0 ? parsed.duration_ms : undefined;
   const hasIncrementalOffset =
     tool === "poll_command" ? Number(args.offset) > 0 || Number(args.stderr_offset) > 0 : undefined;
   const autoCorrectedJobId = Boolean(resultObj?.job_id_autocorrected_from);
@@ -308,13 +367,16 @@ function buildKpiEntryFromAudit(parsed: Record<string, unknown>): KpiCallEntry |
     isError,
     outcome,
     jobOutcome,
+    observedProcessOutcome,
+    expectedRefusal: preHandlerDenials.has(rawError) || (pilotTools.has(tool) && pilotRefusals.has(rawError)),
     ...(errorKind ? { errorKind } : {}),
     ...(errorMsg ? { errorMsg } : {}),
     textChars,
     ...(targetPath ? { targetPath } : {}),
     ...(targetPaths ? { targetPaths } : {}),
     ...(batchCount !== undefined ? { batchCount } : {}),
-    ...(waitMs !== undefined ? { waitMs } : {}),
+    ...(pollWait !== undefined ? { pollWaitSource: pollWait } : {}),
+    ...(pollResponseDurationMs !== undefined ? { pollResponseDurationMs } : {}),
     ...(hasIncrementalOffset !== undefined ? { hasIncrementalOffset } : {}),
     ...(autoCorrectedJobId ? { autoCorrectedJobId: true } : {}),
     ...(compactedFrames ? { compactedFrames } : {}),
@@ -390,6 +452,32 @@ function filterKpiEntriesByWindow(entries: KpiCallEntry[], windowKey: string, no
   return { list: entries.filter((e) => e.version === MCP_SERVER_VERSION), label: `Versao ${CURRENT_KPI_WINDOW} (Atual)` };
 }
 
+const preHandlerReadDenials = new Set(["CONTEXT_REQUIRED", "CONTEXT_INVALID", "CONTEXT_MISMATCH", "RUN_ACTIVE_ONLY_PILOT_TOOLS_ALLOWED"]);
+const preHandlerDenials = new Set([...preHandlerReadDenials, "RUN_WAITING_FOR_GENERAL_CALLS"]);
+const pilotTools = new Set(["start_run", "list_plan_modules", "record_progress", "finish_run"]);
+const pilotRefusals = new Set([
+  "RUN_NOT_AVAILABLE", "EXECUTOR_BRIDGE_DISABLED", "RUN_EXPIRED", "RUN_ALREADY_REPORTED", "RUN_KIND_MISMATCH",
+  "START_REQUIRED", "READ_RECEIPT_REQUIRED", "PROGRESS_CONFLICT", "PROGRESS_SEQUENCE", "PROGRESS_UNCHANGED",
+  "RESULT_CONFLICT",
+]);
+
+function emptyProcessResultCounts(): ProcessResultCounts {
+  return { calls: 0, success: 0, nonzero: 0, timeout: 0, running: 0, killed: 0, outputLimit: 0, unobserved: 0 };
+}
+
+function countProcessResult(counts: ProcessResultCounts, outcome: ToolOutcome | undefined): void {
+  counts.calls += 1;
+  switch (outcome) {
+    case "success": counts.success += 1; break;
+    case "command_nonzero_exit": counts.nonzero += 1; break;
+    case "timeout": counts.timeout += 1; break;
+    case "running": counts.running += 1; break;
+    case "killed": counts.killed += 1; break;
+    case "output_limit": counts.outputLimit += 1; break;
+    default: counts.unobserved += 1;
+  }
+}
+
 function computeKpiWindowMetrics(entries: KpiCallEntry[], windowKey: string, windowLabel: string): KpiWindowMetrics {
   const totalCalls = entries.length;
   const firstTimestamp = totalCalls > 0 ? entries[0].timestamp : null;
@@ -400,6 +488,10 @@ function computeKpiWindowMetrics(entries: KpiCallEntry[], windowKey: string, win
 
   const activeDaysSet = new Set<string>();
   let totalErrors = 0;
+  let toolFailures = 0;
+  let expectedRefusals = 0;
+  const commandResults = emptyProcessResultCounts();
+  const pollJobResults = emptyProcessResultCounts();
 
   let editFileCalls = 0;
   let multiEditFileCalls = 0;
@@ -410,8 +502,10 @@ function computeKpiWindowMetrics(entries: KpiCallEntry[], windowKey: string, win
   let startCommandCalls = 0;
   let pollCommandCalls = 0;
   let pollErrors = 0;
+  let pollRefusals = 0;
   let nonzeroJobResults = 0;
-  let longWaitPolls = 0;
+  const pollWait: Record<PollWaitSource, number> = { defaulted: 0, explicitShort: 0, explicitLong: 0, notApplicable: 0, unknown: 0 };
+  const pollResponseDurations: number[] = [];
   let incrementalOffsetPolls = 0;
   let autoCorrectedJobIds = 0;
   let compactedWatchFrames = 0;
@@ -426,6 +520,7 @@ function computeKpiWindowMetrics(entries: KpiCallEntry[], windowKey: string, win
   let readFileCalls = 0;
   let readFilesCalls = 0;
   let totalReadBatchFiles = 0;
+  let readBatchSamples = 0;
 
   let totalPayloadChars = 0;
   const payloadCharsArr: number[] = [];
@@ -478,6 +573,9 @@ function computeKpiWindowMetrics(entries: KpiCallEntry[], windowKey: string, win
     tm.totalChars += e.textChars;
     tm.chars.push(e.textChars);
 
+    if (e.expectedRefusal) expectedRefusals += 1;
+    else if (e.outcome === "tool_error") toolFailures += 1;
+
     if (e.isError) {
       totalErrors += 1;
       tm.errors += 1;
@@ -517,22 +615,34 @@ function computeKpiWindowMetrics(entries: KpiCallEntry[], windowKey: string, win
       readFileCalls += 1;
     } else if (e.tool === "read_files") {
       readFilesCalls += 1;
-      totalReadBatchFiles += e.batchCount ?? 1;
+      // Count policy refusals as calls/errors, not as batches reaching the handler.
+      if (!e.errorMsg || !preHandlerReadDenials.has(e.errorMsg)) {
+        readBatchSamples += 1;
+        totalReadBatchFiles += e.batchCount ?? 1;
+      }
     } else if (e.tool === "start_command") {
       startCommandCalls += 1;
+      countProcessResult(commandResults, e.observedProcessOutcome);
       if (e.jobId) startedJobIds.add(e.jobId);
       if (e.manualNvmPath) manualNvmCalls += 1;
       if (e.compactedFrames) compactedWatchFrames += e.compactedFrames;
     } else if (e.tool === "poll_command") {
       pollCommandCalls += 1;
-      if (e.outcome === "tool_error") pollErrors += 1;
+      if (e.outcome === "tool_error") {
+        pollErrors += 1;
+        if (e.expectedRefusal) pollRefusals += 1;
+      } else {
+        countProcessResult(pollJobResults, e.observedProcessOutcome);
+      }
       if (e.jobOutcome === "command_nonzero_exit") nonzeroJobResults += 1;
-      if ((e.waitMs ?? 0) >= 60_000) longWaitPolls += 1;
+      pollWait[e.pollWaitSource ?? "unknown"] += 1;
+      if (e.pollResponseDurationMs !== undefined) pollResponseDurations.push(e.pollResponseDurationMs);
       if (e.hasIncrementalOffset) incrementalOffsetPolls += 1;
       if (e.autoCorrectedJobId) autoCorrectedJobIds += 1;
       if (e.compactedFrames) compactedWatchFrames += e.compactedFrames;
     } else if (e.tool === "run_command") {
       runCommandCalls += 1;
+      countProcessResult(commandResults, e.observedProcessOutcome);
       if (e.manualNvmPath) manualNvmCalls += 1;
       if (e.shellAntiPattern) shellReadSearchAntiPatterns += 1;
       if (e.timedOut || e.errorKind === "sync_timeout") syncTimeouts += 1;
@@ -589,7 +699,10 @@ function computeKpiWindowMetrics(entries: KpiCallEntry[], windowKey: string, win
     pollCommandCalls > 0 ? round2(((pollCommandCalls - pollErrors) / pollCommandCalls) * 100) : 100;
   const trackedJobCount = startedJobIds.size > 0 ? startedJobIds.size : startCommandCalls;
   const pollsPerJob = trackedJobCount > 0 ? round2(pollCommandCalls / trackedJobCount) : 0;
-  const longWaitPollPct = pollCommandCalls > 0 ? round1((longWaitPolls / pollCommandCalls) * 100) : 100;
+  const longWaitPolls = pollWait.defaulted + pollWait.explicitLong;
+  const knownPollWaits = longWaitPolls + pollWait.explicitShort;
+  const longWaitPollPct = knownPollWaits > 0 ? round1((longWaitPolls / knownPollWaits) * 100) : 0;
+  pollResponseDurations.sort((a, b) => a - b);
   const incrementalOffsetPct = pollCommandCalls > 0 ? round1((incrementalOffsetPolls / pollCommandCalls) * 100) : 0;
 
   const commandCallsTotal = runCommandCalls + startCommandCalls;
@@ -602,7 +715,7 @@ function computeKpiWindowMetrics(entries: KpiCallEntry[], windowKey: string, win
 
   const totalReadOps = readFileCalls + readFilesCalls;
   const readBatchRatioPct = totalReadOps > 0 ? round1((readFilesCalls / totalReadOps) * 100) : 0;
-  const avgFilesPerReadBatch = readFilesCalls > 0 ? round1(totalReadBatchFiles / readFilesCalls) : 0;
+  const avgFilesPerReadBatch = readBatchSamples > 0 ? round1(totalReadBatchFiles / readBatchSamples) : 0;
   const editBatchRatioPct = totalEdits > 0 ? round1((multiEditFileCalls / totalEdits) * 100) : 0;
   const avgEditsPerMultiEdit = multiEditFileCalls > 0 ? round1(totalMultiEditBlocks / multiEditFileCalls) : 0;
 
@@ -697,6 +810,8 @@ function computeKpiWindowMetrics(entries: KpiCallEntry[], windowKey: string, win
       successRatePct,
       errorRatePct,
     },
+    callOutcomes: { calls: totalCalls, toolFailures, expectedRefusals, handled: totalCalls - toolFailures - expectedRefusals },
+    commandResults,
     editing: {
       totalEdits,
       editFileCalls,
@@ -714,11 +829,22 @@ function computeKpiWindowMetrics(entries: KpiCallEntry[], windowKey: string, win
       startCommandCalls,
       pollCommandCalls,
       pollErrors,
+      lookupFailures: pollErrors - pollRefusals,
+      expectedRefusals: pollRefusals,
+      jobResults: pollJobResults,
       nonzeroJobResults,
       pollSuccessPct,
       pollsPerJob,
       longWaitPolls,
       longWaitPollPct,
+      wait: {
+        ...pollWait,
+        responseDurationMs: {
+          n: pollResponseDurations.length,
+          p50: pollResponseDurations.length ? percentile(pollResponseDurations, 0.5) : null,
+          p95: pollResponseDurations.length ? percentile(pollResponseDurations, 0.95) : null,
+        },
+      },
       incrementalOffsetPolls,
       incrementalOffsetPct,
       autoCorrectedJobIds,
@@ -805,7 +931,7 @@ export interface TransactionRecord {
   error?: string;
 }
 
-export type ContextStatus = "executando" | "ativo" | "ocioso" | "encerrado" | "sem_contexto";
+export type ContextStatus = "executando" | "ativo" | "ocioso" | "sem_atividade" | "sem_contexto";
 
 export interface ContextSnapshot {
   contextId: string;
@@ -821,6 +947,75 @@ export interface ContextSnapshot {
   lastActivityMs: number;
   lastTool?: string;
   lastOutcome?: string;
+}
+
+type RunningContextExecution = {
+  tool: string;
+  status: "running";
+  startedAtMs: number;
+};
+
+type CompletedContextExecution = {
+  tool: string;
+  status: "ok" | "error";
+  outcome: ToolOutcome;
+  startedAtMs: number;
+  finishedAtMs: number;
+  durationMs: number;
+};
+
+type ContextCompletion = { execution: CompletedContextExecution; order: number };
+
+function compareContextCompletions(a: ContextCompletion, b: ContextCompletion): number {
+  return b.execution.finishedAtMs - a.execution.finishedAtMs || b.order - a.order;
+}
+
+function contextExecutionOutcome(outcome: ToolOutcome | undefined, isError: boolean): ToolOutcome {
+  return outcome && CONTEXT_OUTCOMES.has(outcome) ? outcome : isError ? "tool_error" : "success";
+}
+
+type ContextActivity = {
+  lastActivityMs: number;
+  toolEvent?: { atMs: number; order: number; name: string; outcome: string };
+};
+
+type ContextCounts = Pick<ContextSnapshot, "totalCalls" | "errorCount">;
+type RecentContext = ContextActivity & ContextCounts & {
+  generation: number;
+  clientId: string | null;
+  bySession: WeakMap<SessionSnapshot, ContextCounts>;
+};
+
+type SessionContextTotals = {
+  primaryActivity: ContextActivity;
+  overrideCalls: number;
+  overrideErrors: number;
+  overrideInFlight: number;
+  overrides: Map<string, ContextActivity & ContextCounts>;
+};
+
+function updateContextActivity(target: ContextActivity, activity: ContextActivity): void {
+  target.lastActivityMs = Math.max(target.lastActivityMs, activity.lastActivityMs);
+  const event = activity.toolEvent;
+  const previous = target.toolEvent;
+  if (event && (!previous || event.atMs > previous.atMs ||
+    (event.atMs === previous.atMs && event.order >= previous.order))) target.toolEvent = event;
+}
+
+function transactionActivity(
+  record: TransactionRecord, order: number, admitted: boolean, auditedAtMs?: number,
+): ContextActivity {
+  if (record.contextId != null && (!admitted || record.category !== "tool_call")) {
+    return { lastActivityMs: 0 };
+  }
+  const atMs = auditedAtMs ?? record.finishedAtMs ?? record.startedAtMs;
+  return {
+    lastActivityMs: atMs,
+    ...(record.category === "tool_call" && record.tool ? { toolEvent: {
+      atMs, order, name: record.tool,
+      outcome: record.result?.job_outcome ?? record.result?.outcome ?? record.status,
+    } } : {}),
+  };
 }
 
 export interface MonitorStats {
@@ -847,6 +1042,8 @@ export interface MonitorSnapshot {
   };
   sessions: SessionSnapshot[];
   contexts: ContextSnapshot[];
+  contextClock: { startedAtMs: number; seq: number; nowMs: number };
+  contextCoverage: { unprotectedCompletions: number; historyPartial: boolean };
   transactions: TransactionRecord[];
   kpis?: KpiComparisonReport;
 }
@@ -858,6 +1055,16 @@ export class McpMonitor {
   private readonly closedSessions: SessionSnapshot[] = [];
   private readonly transactions: TransactionRecord[] = [];
   private readonly inFlightById = new Map<string, TransactionRecord>();
+  private readonly sessionContextTotals = new WeakMap<SessionSnapshot, SessionContextTotals>();
+  private readonly recentContexts = new Map<string, RecentContext>();
+  private readonly contextExecutions = new Map<string, ContextCompletion[]>();
+  private contextHistoryPartial = false;
+  private unprotectedContextCompletions = 0;
+  private contextFrameSeq = 0;
+  private readonly transactionAttribution = new WeakMap<
+    TransactionRecord, { session?: WeakRef<SessionSnapshot>; order: number; admitted: boolean; generation?: number; auditedAtMs?: number }
+  >();
+  private contextActivityOrder = 0;
   private readonly kpiEntries: KpiCallEntry[] = [];
   private kpiMutationSeq = 0;
   private readonly kpiWindowCache = new Map<
@@ -888,6 +1095,56 @@ export class McpMonitor {
       this.kpiEntries.shift();
     }
     this.kpiMutationSeq += 1;
+  }
+
+  private rememberContextExecution(contextId: string, execution: CompletedContextExecution, order: number): string | undefined {
+    let entries = this.contextExecutions.get(contextId);
+    let evicted: string | undefined;
+    if (!entries) {
+      if (this.contextExecutions.size >= MAX_RECENT_CONTEXTS) {
+        let oldest: ContextCompletion | undefined;
+        for (const [id, history] of this.contextExecutions) {
+          if (!oldest || compareContextCompletions(history[0], oldest) > 0) {
+            evicted = id;
+            oldest = history[0];
+          }
+        }
+        this.contextHistoryPartial = true;
+        if (!oldest || evicted === undefined || compareContextCompletions({ execution, order }, oldest) >= 0) return undefined;
+        this.contextExecutions.delete(evicted);
+      }
+      entries = [];
+      this.contextExecutions.set(contextId, entries);
+    }
+    entries.push({ execution, order });
+    entries.sort(compareContextCompletions);
+    if (entries.length > MAX_CONTEXT_EXECUTIONS) entries.pop();
+    return evicted;
+  }
+
+  getContextExecutions(id: string): { completed: CompletedContextExecution[]; running: RunningContextExecution[] } {
+    if (!isNamedContextId(id)) return { completed: [], running: [] };
+    const running: RunningContextExecution[] = [];
+    for (const record of this.inFlightById.values()) {
+      if (record.contextId === id && record.tool && this.transactionAttribution.get(record)?.admitted) {
+        running.push({ tool: record.tool, status: "running", startedAtMs: record.startedAtMs });
+      }
+    }
+    running.sort((a, b) => b.startedAtMs - a.startedAtMs);
+    return { completed: (this.contextExecutions.get(id) ?? []).map(({ execution }) => ({ ...execution })), running };
+  }
+
+  updateContextArchive(store: ContextArchiveStore, action: ArchiveAction, id: string) {
+    const result = store.update(action, id, () => {
+      for (const record of this.inFlightById.values()) {
+        if (record.contextId === id && this.transactionAttribution.get(record)?.admitted) return "running";
+      }
+      if (!this.getContextSnapshots().some(context => context.contextId === id)) return "unknown";
+      return undefined;
+    });
+    // An idempotent retry can be the first durable confirmation after an I/O error.
+    if (result === "changed" || result === "unchanged") this.broadcast("context-archives", null);
+    return result;
   }
 
   private getCachedWindowMetrics(windowKey: string, nowMs: number): KpiWindowMetrics {
@@ -959,6 +1216,22 @@ export class McpMonitor {
           const parsed = JSON.parse(line) as Record<string, unknown>;
           const kpiEntry = buildKpiEntryFromAudit(parsed);
           if (kpiEntry && configuredExpiredVersions.has(kpiEntry.version)) continue;
+          const auditedAtMs = typeof parsed.timestamp === "string" ? Date.parse(parsed.timestamp) : NaN;
+          const admitted = Boolean(kpiEntry) && Number.isFinite(auditedAtMs) &&
+            !(typeof parsed.error === "string" && preHandlerDenials.has(parsed.error));
+          let order = 0;
+          if (kpiEntry && admitted && parsed.event === "mcp.tool_call" && isNamedContextId(kpiEntry.contextId)) {
+            order = ++this.contextActivityOrder;
+            const durationMs = Number.isFinite(kpiEntry.durationMs) ? kpiEntry.durationMs : 0;
+            this.rememberContextExecution(kpiEntry.contextId, {
+              tool: kpiEntry.tool,
+              status: kpiEntry.isError ? "error" : "ok",
+              outcome: contextExecutionOutcome(kpiEntry.jobOutcome ?? kpiEntry.outcome, kpiEntry.isError),
+              startedAtMs: Math.max(0, auditedAtMs - durationMs),
+              finishedAtMs: auditedAtMs,
+              durationMs,
+            }, order);
+          }
           if (kpiEntry) {
             this.pushKpiEntry(kpiEntry);
             this.hydratedAuditEntries += 1;
@@ -1002,6 +1275,11 @@ export class McpMonitor {
               } : resultObj,
               error: typeof parsed.error === "string" ? parsed.error : undefined,
             };
+            this.transactionAttribution.set(record, {
+              order,
+              admitted: record.contextId == null ? admitted : order !== 0,
+              ...(order ? { auditedAtMs } : {}),
+            });
             this.pushTransaction(record, false);
           }
         } catch {
@@ -1023,7 +1301,9 @@ export class McpMonitor {
     }
     if (broadcast) {
       this.totalTransactionsSeen += 1;
-      this.broadcast("transaction", { action: "create", transaction: record, stats: this.getStats() });
+      const historyChanged = isNamedContextId(record.contextId) && this.transactionAttribution.get(record)?.admitted
+        ? [record.contextId] : undefined;
+      this.broadcast("transaction", { action: "create", transaction: record, stats: this.getStats(), historyChanged });
     }
   }
 
@@ -1057,6 +1337,13 @@ export class McpMonitor {
       totalCalls: 0,
       errorCount: 0,
     };
+    this.sessionContextTotals.set(snapshot, {
+      primaryActivity: { lastActivityMs: params.contextId ? 0 : now },
+      overrideCalls: 0,
+      overrideErrors: 0,
+      overrideInFlight: 0,
+      overrides: new Map(),
+    });
     this.activeSessions.set(params.sessionId, snapshot);
     this.broadcast("session", { action: "open", session: snapshot, stats: this.getStats() });
     return snapshot;
@@ -1072,6 +1359,8 @@ export class McpMonitor {
     const now = Date.now();
     session.lastActivityMs = now;
     session.lastActivityAt = new Date(now).toISOString();
+    const totals = this.sessionContextTotals.get(session);
+    if (totals && !session.contextId) updateContextActivity(totals.primaryActivity, { lastActivityMs: now });
     if (updates?.sseConnected !== undefined) session.sseConnected = updates.sseConnected;
     if (updates?.remoteIp) session.remoteIp = updates.remoteIp;
     if (updates?.clientId) session.clientId = updates.clientId;
@@ -1102,22 +1391,11 @@ export class McpMonitor {
   }
 
   getContextSnapshots(nowMs = Date.now()): ContextSnapshot[] {
-    type ContextAccumulator = {
-      contextId: string;
-      clientId: string | null;
-      sessionCount: number;
-      activeSessionCount: number;
+    type ContextAccumulator = ContextActivity & Omit<ContextSnapshot, "status" | "lastActivityAt" | "sessionIds"> & {
       sessionIds: Set<string>;
-      inFlightCount: number;
-      totalCalls: number;
-      transactionCallCount: number;
-      sessionErrorCount: number;
-      transactionErrorCount: number;
-      lastActivityMs: number;
-      lastTool?: string;
-      lastOutcome?: string;
     };
     const contexts = new Map<string, ContextAccumulator>();
+    const retainedSessions = new Set<SessionSnapshot>();
     const ensure = (contextId: string): ContextAccumulator => {
       const existing = contexts.get(contextId);
       if (existing) return existing;
@@ -1129,47 +1407,102 @@ export class McpMonitor {
         sessionIds: new Set(),
         inFlightCount: 0,
         totalCalls: 0,
-        transactionCallCount: 0,
-        sessionErrorCount: 0,
-        transactionErrorCount: 0,
+        errorCount: 0,
         lastActivityMs: 0,
       };
       contexts.set(contextId, created);
       return created;
     };
+    const protectedContexts = new Map<string, RecentContext>();
+    for (const [id, recent] of this.recentContexts) {
+      if (nowMs - recent.lastActivityMs >= CONTEXT_IDLE_TTL_MS) continue;
+      protectedContexts.set(id, recent);
+      const context = ensure(id);
+      context.clientId = recent.clientId;
+      context.totalCalls = recent.totalCalls;
+      context.errorCount = recent.errorCount;
+      updateContextActivity(context, recent);
+    }
     const addSession = (session: SessionSnapshot): void => {
+      retainedSessions.add(session);
       const context = ensure(session.contextId ?? "sem_contexto");
+      const totals = this.sessionContextTotals.get(session);
       context.clientId ??= session.clientId;
       context.sessionCount += 1;
-      if (session.status === "active") context.activeSessionCount += 1;
       context.sessionIds.add(session.sessionId);
-      context.inFlightCount += session.inFlightCount;
-      context.totalCalls += session.totalCalls;
-      context.sessionErrorCount += session.errorCount;
-      if (session.lastActivityMs >= context.lastActivityMs) context.lastActivityMs = session.lastActivityMs;
+      if (session.status === "active") {
+        context.activeSessionCount += 1;
+        if (!session.contextId) context.inFlightCount += session.inFlightCount - (totals?.overrideInFlight ?? 0);
+      }
+      // Transport counters include overrides even after the per-context limit is reached.
+      const overlap = protectedContexts.get(context.contextId)?.bySession.get(session);
+      context.totalCalls += session.totalCalls - (totals?.overrideCalls ?? 0) - (overlap?.totalCalls ?? 0);
+      context.errorCount += session.errorCount - (totals?.overrideErrors ?? 0) - (overlap?.errorCount ?? 0);
+      if (totals) updateContextActivity(context, totals.primaryActivity);
+      for (const [contextId, aggregate] of totals?.overrides ?? []) {
+        const effective = ensure(contextId);
+        effective.clientId ??= session.clientId;
+        const overlap = protectedContexts.get(contextId)?.bySession.get(session);
+        effective.totalCalls += aggregate.totalCalls - (overlap?.totalCalls ?? 0);
+        effective.errorCount += aggregate.errorCount - (overlap?.errorCount ?? 0);
+        updateContextActivity(effective, aggregate);
+      }
     };
     for (const session of this.activeSessions.values()) addSession(session);
     for (const session of this.closedSessions) addSession(session);
-    for (const transaction of this.transactions) {
+    const observe = (transaction: TransactionRecord): void => {
       const context = ensure(transaction.contextId ?? "sem_contexto");
-      if (transaction.category === "tool_call") context.transactionCallCount += 1;
-      context.clientId ??= transaction.clientId ?? null;
-      if (transaction.status === "error") context.transactionErrorCount += 1;
-      const activityMs = transaction.finishedAtMs ?? transaction.startedAtMs;
-      if (activityMs >= context.lastActivityMs) {
-        context.lastActivityMs = activityMs;
-        if (transaction.tool) context.lastTool = transaction.tool;
-        context.lastOutcome = transaction.result?.job_outcome ?? transaction.result?.outcome ?? transaction.status;
+      const attribution = this.transactionAttribution.get(transaction);
+      const session = attribution?.session?.deref();
+      const retainedSession = session && retainedSessions.has(session) ? session : undefined;
+      if (transaction.category === "tool_call") {
+        const countedByTransport = retainedSession && (retainedSession.contextId ?? null) === transaction.contextId;
+        const inFlight = this.inFlightById.has(transaction.id);
+        if (inFlight && (transaction.contextId != null ? attribution?.admitted : !countedByTransport)) {
+          context.inFlightCount += 1;
+        }
+        const countedByOverride = retainedSession && this.sessionContextTotals.get(retainedSession)?.overrides.has(context.contextId);
+        const countedByWindow = attribution?.generation !== undefined &&
+          attribution.generation === protectedContexts.get(context.contextId)?.generation;
+        if (!countedByTransport && !countedByOverride && !countedByWindow) {
+          context.totalCalls += 1;
+          if (transaction.status === "error") context.errorCount += 1;
+        }
       }
+      context.clientId ??= transaction.clientId ?? null;
+      updateContextActivity(context, transactionActivity(
+        transaction, attribution?.order ?? 0, attribution?.admitted ?? false, attribution?.auditedAtMs,
+      ));
+    };
+    const retained = new Set<string>();
+    for (const transaction of this.transactions) {
+      retained.add(transaction.id);
+      observe(transaction);
+    }
+    for (const transaction of this.inFlightById.values()) {
+      if (!retained.has(transaction.id)) observe(transaction);
+    }
+    for (const [id, history] of this.contextExecutions) {
+      const context = ensure(id);
+      const { execution, order } = history[0];
+      if (context.toolEvent?.order !== order) {
+        updateContextActivity(context, {
+          lastActivityMs: execution.finishedAtMs,
+          toolEvent: { atMs: execution.finishedAtMs, order, name: execution.tool, outcome: execution.outcome },
+        });
+      }
+      // History may overlap both session totals and the global buffer.
+      context.totalCalls = Math.max(context.totalCalls, history.length);
+      context.errorCount = Math.max(context.errorCount, history.filter(row => row.execution.status === "error").length);
     }
     return [...contexts.values()].map((context): ContextSnapshot => {
       const status: ContextStatus = context.contextId === "sem_contexto"
         ? "sem_contexto"
-        : context.activeSessionCount === 0
-          ? "encerrado"
-          : context.inFlightCount > 0
-            ? "executando"
-            : nowMs - context.lastActivityMs <= CONTEXT_IDLE_TTL_MS
+        : context.inFlightCount > 0
+          ? "executando"
+          : !context.toolEvent
+            ? "sem_atividade"
+            : nowMs - context.lastActivityMs < CONTEXT_IDLE_TTL_MS
               ? "ativo"
               : "ocioso";
       return {
@@ -1180,12 +1513,11 @@ export class McpMonitor {
         activeSessionCount: context.activeSessionCount,
         sessionIds: [...context.sessionIds],
         inFlightCount: context.inFlightCount,
-        totalCalls: context.sessionCount > 0 ? context.totalCalls : context.transactionCallCount,
-        errorCount: context.sessionCount > 0 ? context.sessionErrorCount : context.transactionErrorCount,
-        lastActivityAt: context.lastActivityMs > 0 ? new Date(context.lastActivityMs).toISOString() : null,
+        totalCalls: context.totalCalls,
+        errorCount: context.errorCount,
+        lastActivityAt: context.toolEvent || context.lastActivityMs > 0 ? new Date(context.lastActivityMs).toISOString() : null,
         lastActivityMs: context.lastActivityMs,
-        ...(context.lastTool ? { lastTool: context.lastTool } : {}),
-        ...(context.lastOutcome ? { lastOutcome: context.lastOutcome } : {}),
+        ...(context.toolEvent ? { lastTool: context.toolEvent.name, lastOutcome: context.toolEvent.outcome } : {}),
       };
     }).sort((a, b) => b.lastActivityMs - a.lastActivityMs);
   }
@@ -1199,17 +1531,12 @@ export class McpMonitor {
     clientId?: string;
     remoteIp?: string;
     startedAtMs?: number;
+    admitted?: boolean;
   }): string {
     const startedAtMs = params.startedAtMs ?? Date.now();
     const id = randomUUID();
     const session = params.sessionId ? this.activeSessions.get(params.sessionId) : undefined;
-    if (session) {
-      session.inFlightCount += 1;
-      session.totalCalls += 1;
-      session.lastActivityMs = startedAtMs;
-      session.lastActivityAt = new Date(startedAtMs).toISOString();
-    }
-    this.totalToolCallsSeen += 1;
+    const contextId = params.contextId ?? session?.contextId ?? null;
     const record: TransactionRecord = {
       id,
       timestamp: new Date(startedAtMs).toISOString(),
@@ -1218,13 +1545,38 @@ export class McpMonitor {
       event: "mcp.tool_call",
       status: "running",
       tool: params.tool,
-      contextId: params.contextId ?? session?.contextId ?? null,
+      contextId,
       sessionId: params.sessionId ?? null,
       requestId: params.requestId ?? null,
       clientId: params.clientId ?? session?.clientId ?? null,
       remoteIp: params.remoteIp ?? session?.remoteIp ?? null,
       args: sanitizeAuditValue(params.args),
     };
+    const order = ++this.contextActivityOrder;
+    const admitted = params.admitted ?? true;
+    this.transactionAttribution.set(record, { session: session ? new WeakRef(session) : undefined, order, admitted });
+    if (session) {
+      session.inFlightCount += 1;
+      session.totalCalls += 1;
+      session.lastActivityMs = startedAtMs;
+      session.lastActivityAt = record.timestamp;
+      const totals = this.sessionContextTotals.get(session);
+      if (totals && contextId !== null && contextId !== session.contextId) {
+        totals.overrideCalls += 1;
+        totals.overrideInFlight += 1;
+        const aggregate = totals.overrides.get(contextId);
+        const activity = transactionActivity(record, order, admitted);
+        if (aggregate) {
+          aggregate.totalCalls += 1;
+          updateContextActivity(aggregate, activity);
+        } else if (totals.overrides.size < MAX_SESSION_CONTEXT_OVERRIDES) {
+          totals.overrides.set(contextId, { totalCalls: 1, errorCount: 0, ...activity });
+        }
+      } else if (totals) {
+        updateContextActivity(totals.primaryActivity, transactionActivity(record, order, admitted));
+      }
+    }
+    this.totalToolCallsSeen += 1;
     this.inFlightById.set(record.id, record);
     this.pushTransaction(record, true);
     if (session) {
@@ -1286,19 +1638,81 @@ export class McpMonitor {
       }
     }
 
-    const session = record.sessionId
-      ? this.activeSessions.get(record.sessionId) ?? this.closedSessions.find((s) => s.sessionId === record.sessionId)
-      : undefined;
-    if (session) {
+    const attribution = this.transactionAttribution.get(record);
+    const order = ++this.contextActivityOrder;
+    if (attribution) attribution.order = order;
+    const session = attribution?.session?.deref();
+    const activity = transactionActivity(record, order, attribution?.admitted ?? false);
+    let historyChanged: string[] | undefined;
+    if (attribution?.admitted && isNamedContextId(record.contextId) && record.tool) {
+      const evicted = this.rememberContextExecution(record.contextId, {
+        tool: record.tool,
+        status: record.status,
+        outcome: contextExecutionOutcome(record.result?.job_outcome ?? record.result?.outcome, isError),
+        startedAtMs: record.startedAtMs,
+        finishedAtMs,
+        durationMs: record.durationMs,
+      }, order);
+      historyChanged = evicted === undefined ? [record.contextId] : [record.contextId, evicted];
+    }
+    if (attribution?.admitted && record.contextId != null) {
+      attribution.generation = this.protectCompletion(record.contextId, record.clientId ?? null, activity, isError, order, session);
+    }
+    if (session && (this.activeSessions.get(session.sessionId) === session || this.closedSessions.includes(session))) {
       session.inFlightCount = Math.max(0, session.inFlightCount - 1);
       if (isError) session.errorCount += 1;
+      const totals = this.sessionContextTotals.get(session);
+      if (totals && record.contextId != null && record.contextId !== session.contextId) {
+        totals.overrideInFlight -= 1;
+        if (isError) totals.overrideErrors += 1;
+        const aggregate = totals.overrides.get(record.contextId);
+        if (aggregate) {
+          if (isError) aggregate.errorCount += 1;
+          updateContextActivity(aggregate, activity);
+        }
+      } else if (totals) {
+        updateContextActivity(totals.primaryActivity, activity);
+      }
       session.lastActivityMs = finishedAtMs;
       session.lastActivityAt = new Date(finishedAtMs).toISOString();
       this.broadcast("session", { action: "update", session, stats: this.getStats() });
     }
 
-    this.broadcast("transaction", { action: "update", transaction: record, stats: this.getStats() });
+    this.broadcast("transaction", { action: "update", transaction: record, stats: this.getStats(), historyChanged });
     return record;
+  }
+
+  private protectCompletion(
+    contextId: string, clientId: string | null, activity: ContextActivity, isError: boolean,
+    order: number, session: SessionSnapshot | undefined,
+  ): number | undefined {
+    for (const [id, recent] of this.recentContexts) {
+      if (activity.lastActivityMs - recent.lastActivityMs >= CONTEXT_IDLE_TTL_MS) this.recentContexts.delete(id);
+    }
+    let recent = this.recentContexts.get(contextId);
+    if (!recent) {
+      if (this.recentContexts.size >= MAX_RECENT_CONTEXTS) {
+        this.unprotectedContextCompletions += 1;
+        return undefined;
+      }
+      recent = { generation: order, clientId, lastActivityMs: 0, totalCalls: 0, errorCount: 0, bySession: new WeakMap() };
+      this.recentContexts.set(contextId, recent);
+    }
+    recent.clientId ??= clientId;
+    updateContextActivity(recent, activity);
+    recent.totalCalls += 1;
+    if (isError) recent.errorCount += 1;
+    // Keep only the overlap with transport counters so a retained row is counted once.
+    if (session && (session.contextId === contextId || this.sessionContextTotals.get(session)?.overrides.has(contextId))) {
+      let overlap = recent.bySession.get(session);
+      if (!overlap) {
+        overlap = { totalCalls: 0, errorCount: 0 };
+        recent.bySession.set(session, overlap);
+      }
+      overlap.totalCalls += 1;
+      if (isError) overlap.errorCount += 1;
+    }
+    return recent.generation;
   }
 
   recordEvent(params: {
@@ -1336,6 +1750,7 @@ export class McpMonitor {
       args: params.args ? sanitizeAuditValue(params.args) : undefined,
       error: params.error ? truncateString(params.error, 500) : undefined,
     };
+    this.transactionAttribution.set(record, { order: ++this.contextActivityOrder, admitted: false });
     this.pushTransaction(record, true);
     return record;
   }
@@ -1422,17 +1837,29 @@ export class McpMonitor {
         hydratedAuditEntries: this.hydratedAuditEntries,
       },
       sessions,
-      contexts: this.getContextSnapshots(),
+      ...this.getContextFrame(),
       // Mais recentes primeiro na listagem inicial.
       transactions: [...this.transactions].reverse(),
       kpis: this.getKpiReport(),
     };
   }
 
+  private getContextFrame() {
+    const nowMs = Date.now();
+    return {
+      contexts: this.getContextSnapshots(nowMs),
+      contextClock: { startedAtMs: this.startedAtMs, seq: ++this.contextFrameSeq, nowMs },
+      contextCoverage: {
+        unprotectedCompletions: this.unprotectedContextCompletions,
+        historyPartial: this.contextHistoryPartial,
+      },
+    };
+  }
+
   private broadcast(event: string, payload: unknown): void {
     if (this.sseClients.size === 0) return;
     const enrichedPayload = payload && typeof payload === "object" && !Array.isArray(payload)
-      ? { ...(payload as Record<string, unknown>), contexts: this.getContextSnapshots() }
+      ? { ...(payload as Record<string, unknown>), ...this.getContextFrame() }
       : payload;
     const message = `event: ${event}\ndata: ${JSON.stringify(enrichedPayload)}\n\n`;
     for (const res of this.sseClients) {
@@ -1455,6 +1882,16 @@ export class McpMonitor {
     router.get("/logs/heartbeat", (_req: Request, res: Response) => {
       res.setHeader("Cache-Control", "no-store");
       res.json({ status: "ok" });
+    });
+
+    router.get("/logs/context-executions", (req: Request, res: Response) => {
+      res.setHeader("Cache-Control", "no-store");
+      const id = req.query.context_id;
+      if (!isNamedContextId(id)) {
+        res.status(400).json({ error: "Contexto inválido." });
+        return;
+      }
+      res.json(this.getContextExecutions(id));
     });
 
     router.get("/logs/kpis", (req: Request, res: Response) => {
@@ -1831,7 +2268,6 @@ function renderLogsDashboardHtml(): string {
   .badge.context-active { color: var(--ok); background: var(--ok-bg); }
   .badge.context-running { color: var(--run); background: var(--run-bg); }
   .badge.context-idle { color: var(--warn); background: var(--warn-bg); }
-  .badge.context-closed { color: var(--err); background: var(--err-bg); }
   .mono { font-family: var(--font-mono); font-size: 12px; }
   .muted { color: var(--muted); }
   .truncate {
@@ -2201,7 +2637,7 @@ function renderLogsDashboardHtml(): string {
   <nav class="tabs-bar" role="tablist" aria-label="Secoes de monitoramento">
     <div class="tabs-nav">
       <button id="tab-btn-transactions" class="tab-btn active" type="button" role="tab" aria-selected="true" aria-controls="tab-panel-transactions" data-tab="transactions">
-        <span>Transacoes em Tempo Real</span>
+        <span>Execucoes</span>
         <span id="tx-count-badge" class="badge neutral">0</span>
       </button>
       <button id="tab-btn-contexts" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="tab-panel-contexts" data-tab="contexts">
@@ -2285,20 +2721,25 @@ function renderLogsDashboardHtml(): string {
           <option value="executando">Executando</option>
           <option value="ativo">Ativo</option>
           <option value="ocioso">Ocioso</option>
-          <option value="encerrado">Encerrado</option>
+          <option value="sem_atividade">Sem atividade</option>
           <option value="sem_contexto">Sem contexto</option>
         </select>
         <input type="search" id="filter-context-search" placeholder="Filtrar por contexto, cliente ou ferramenta..." style="min-width:260px;flex:1;" />
+        <button type="button" id="btn-context-archives" aria-pressed="false" aria-controls="context-archives">Arquivados</button>
+        <button type="button" id="btn-context-archives-refresh">Atualizar arquivos</button>
       </div>
     </div>
 
-    <div class="grid-section">
+    <p id="context-archives-status" class="muted" style="padding:0 14px;" role="status" hidden></p>
+    <p id="context-archive-feedback" class="muted" style="padding:0 14px;" role="status" hidden></p>
+    <div class="grid-section" id="active-contexts">
       <div class="section-header">
         <div class="section-title">
           <span>Status por Contexto</span>
         </div>
-        <span class="muted" style="font-size:12px;">Clique em um contexto para filtrar suas transacoes</span>
+        <span class="muted" style="font-size:12px;">Janela de 5 min após a última chamada admitida</span>
       </div>
+      <p id="context-coverage" class="muted" style="padding:0 14px;" role="status" hidden></p>
       <div style="overflow-x:auto;">
         <table>
           <thead>
@@ -2312,11 +2753,38 @@ function renderLogsDashboardHtml(): string {
               <th>Erros</th>
               <th>Ultima ferramenta</th>
               <th>Ultima atividade</th>
+              <th>Janela / Ociosidade</th>
+              <th>Ações</th>
             </tr>
           </thead>
           <tbody id="contexts-tbody">
-            <tr><td colspan="9" class="empty">Nenhum contexto registrado ainda.</td></tr>
+            <tr><td colspan="11" class="empty">Carregando contextos…</td></tr>
           </tbody>
+        </table>
+      </div>
+    </div>
+    <div class="grid-section" id="context-archives" hidden>
+      <div class="section-header"><div class="section-title">Contextos arquivados</div></div>
+      <div style="overflow-x:auto;">
+        <table>
+          <thead><tr><th>Contexto</th><th>Arquivado em</th><th>Ações</th></tr></thead>
+          <tbody id="context-archives-tbody">
+            <tr><td colspan="3" class="empty">Carregando contextos arquivados…</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+    <div class="grid-section" id="context-executions" hidden>
+      <div class="section-header">
+        <div class="section-title">Execucoes de <span id="context-executions-id" class="mono"></span></div>
+        <button type="button" id="btn-context-executions-refresh">Atualizar</button>
+      </div>
+      <p class="muted" style="padding:0 14px;">Últimas ${MAX_CONTEXT_EXECUTIONS} chamadas concluídas e chamadas em andamento deste contexto.</p>
+      <p id="context-executions-status" class="muted" style="padding:0 14px;" role="status"></p>
+      <div style="overflow-x:auto;">
+        <table aria-label="Execucoes do contexto selecionado">
+          <thead><tr><th>Horário</th><th>Ferramenta</th><th>Status</th><th>Resultado</th><th>Duração</th></tr></thead>
+          <tbody id="context-executions-body"></tbody>
         </table>
       </div>
     </div>
@@ -2563,7 +3031,7 @@ function renderLogsDashboardHtml(): string {
           <span>Desempenho Qualitativo e Quantitativo por Ferramenta</span>
           <span id="kpi-tools-count-badge" class="badge neutral">0</span>
         </div>
-        <span class="muted" style="font-size:12px;">Comparativo de volume, taxa de erro, latencia p50/p95 e pegada de contexto (chars)</span>
+        <span class="muted" style="font-size:12px;">Volume, erros pelo critério legado, duração das chamadas e tamanho das respostas</span>
       </div>
       <div style="overflow-x:auto;">
         <table>
@@ -2571,7 +3039,7 @@ function renderLogsDashboardHtml(): string {
             <tr>
               <th>Ferramenta</th>
               <th>Volume (Calls / %)</th>
-              <th>Erros / Taxa Atual</th>
+              <th>Erros (legado) / Taxa Atual</th>
               <th>Baseline / Variacao (Δ)</th>
               <th>Latencia (Media / p50 / p95)</th>
               <th>Payload (Media / p95 chars)</th>
@@ -2645,6 +3113,8 @@ function renderLogsDashboardHtml(): string {
     paused: false,
     sessions: new Map(),
     contexts: new Map(),
+    contextHistory: { id: null, timer: null, controller: null, refreshAfterRequest: false },
+    contextArchive: { entries: null, unavailable: false, show: false, request: null, pending: new Set() },
     transactions: [],
     txById: new Map(),
     expandedTx: new Set(),
@@ -2735,6 +3205,13 @@ function renderLogsDashboardHtml(): string {
     }
     if (valid === 'kpis') {
       fetchKpis();
+    }
+    if (valid === 'contexts') {
+      if (!state.contextArchive.entries && !state.contextArchive.request) loadContextArchives();
+      if (!state.paused) {
+        renderContexts();
+        scheduleContextExecutions();
+      }
     }
   }
 
@@ -3242,22 +3719,51 @@ function renderLogsDashboardHtml(): string {
     return status === 'executando' ? 'context-running'
       : status === 'ativo' ? 'context-active'
         : status === 'ocioso' ? 'context-idle'
-          : status === 'encerrado' ? 'context-closed'
-            : 'neutral';
+          : 'neutral';
   }
 
-  function currentContextStatus(context) {
+  function contextNowMs(tick) {
+    const clock = state.contextClock;
+    return clock ? clock.anchorMs + (tick - clock.tick) : 0;
+  }
+
+  function applyContextFrame(data) {
+    const clock = data.contextClock;
+    if (!clock || !Array.isArray(data.contexts)) return;
+    const previous = state.contextClock;
+    if (previous && (clock.startedAtMs < previous.startedAtMs ||
+      (clock.startedAtMs === previous.startedAtMs && clock.seq <= previous.seq))) return;
+    const tick = performance.now();
+    state.contextClock = { ...clock, tick, anchorMs: Math.max(clock.nowMs, contextNowMs(tick)) };
+    state.contexts = new Map(data.contexts.map(context => [context.contextId, context]));
+    const count = data.contextCoverage?.unprotectedCompletions || 0;
+    const partialHistory = Boolean(data.contextCoverage?.historyPartial);
+    const notice = el('context-coverage');
+    notice.hidden = count === 0 && !partialHistory;
+    notice.textContent = [
+      count ? 'Cobertura parcial: ' + count + ' conclusão(ões) sem proteção desde o início do processo.' : '',
+      partialHistory ? 'Histórico por contexto parcial: limite de ${MAX_RECENT_CONTEXTS} contextos atingido.' : '',
+    ].filter(Boolean).join(' ');
+  }
+
+  function currentContextStatus(context, ageMs) {
     if (context.contextId === 'sem_contexto') return 'sem_contexto';
-    if ((context.activeSessionCount || 0) === 0) return 'encerrado';
     if ((context.inFlightCount || 0) > 0) return 'executando';
-    const lastActivityMs = context.lastActivityAt ? Date.parse(context.lastActivityAt) : 0;
-    return lastActivityMs > 0 && Date.now() - lastActivityMs <= 5 * 60 * 1000 ? 'ativo' : 'ocioso';
+    if (!context.lastActivityAt) return 'sem_atividade';
+    return ageMs < ${CONTEXT_IDLE_TTL_MS} ? 'ativo' : 'ocioso';
   }
 
   function renderContexts() {
     const statusFilter = el('filter-context-status').value;
     const q = el('filter-context-search').value.trim().toLowerCase();
-    const list = Array.from(state.contexts.values()).map((context) => ({ ...context, status: currentContextStatus(context) })).filter((context) => {
+    const nowMs = contextNowMs(performance.now());
+    const archive = state.contextArchive;
+    if (archive && !archive.entries && !archive.unavailable) return;
+    const list = Array.from(state.contexts.values()).map((context) => {
+      const ageMs = Math.max(0, nowMs - context.lastActivityMs);
+      return { ...context, ageMs, status: currentContextStatus(context, ageMs) };
+    }).filter((context) => {
+      if (archive?.entries?.has(context.contextId)) return false;
       if (statusFilter && context.status !== statusFilter) return false;
       if (q) {
         const hay = [context.contextId, context.clientId, context.lastTool, context.lastOutcome].filter(Boolean).join(' ').toLowerCase();
@@ -3268,34 +3774,246 @@ function renderLogsDashboardHtml(): string {
     el('context-count-badge').textContent = list.length;
     const tbody = el('contexts-tbody');
     if (list.length === 0) {
-      tbody.innerHTML = '<tr><td colspan="9" class="empty">Nenhum contexto corresponde aos filtros.</td></tr>';
+      replaceContextRows(tbody, '<tr><td colspan="11" class="empty">Nenhum contexto corresponde aos filtros.</td></tr>');
       return;
     }
-    tbody.innerHTML = list.map((context) => {
+    replaceContextRows(tbody, list.map((context) => {
       const sessionLabel = (context.activeSessionCount || 0) + ' ativas / ' + (context.sessionCount || 0) + ' total';
-      return '<tr class="context-row" data-context-id="' + esc(context.contextId) + '" title="Clique para filtrar transacoes deste contexto">' +
-        '<td><span class="badge ' + contextStatusClass(context.status) + '">' + esc(context.status) + '</span></td>' +
-        '<td class="mono"><span class="link-chip">' + esc(context.contextId) + '</span></td>' +
+      const age = context.lastActivityAt ? ' · há ' + fmtMmSs(context.ageMs / 1000) : '';
+      const windowLabel = context.status === 'ativo'
+        ? 'Restam ' + fmtMmSs(Math.ceil((${CONTEXT_IDLE_TTL_MS} - context.ageMs) / 1000))
+        : context.status === 'ocioso' ? 'Ocioso há ' + fmtMmSs((context.ageMs - ${CONTEXT_IDLE_TTL_MS}) / 1000) : '—';
+      return '<tr class="context-row" data-context-id="' + esc(context.contextId) + '">' +
+        '<td><span class="badge ' + contextStatusClass(context.status) + '">' + esc(context.status.replace('_', ' ')) + '</span></td>' +
+        '<td class="mono">' + (context.contextId === 'sem_contexto' ? esc(context.contextId)
+          : '<button type="button" class="link-chip" aria-controls="context-executions">' + esc(context.contextId) + '</button>') + '</td>' +
         '<td>' + esc(context.clientId || '-') + '</td>' +
         '<td class="mono">' + esc(sessionLabel) + '</td>' +
         '<td class="mono">' + (context.inFlightCount || 0) + '</td>' +
         '<td class="mono">' + (context.totalCalls || 0) + '</td>' +
         '<td class="mono"><span style="color:var(--err)">' + (context.errorCount || 0) + '</span></td>' +
         '<td class="mono">' + esc(context.lastTool || '-') + '</td>' +
-        '<td class="mono muted">' + fmtTime(context.lastActivityAt) + '</td>' +
+        '<td class="mono muted">' + fmtTime(context.lastActivityAt) + age + '</td>' +
+        '<td class="mono muted">' + windowLabel + '</td>' +
+        '<td>' + (context.contextId === 'sem_contexto' ? '' : contextArchiveButton('archive', context.contextId)) + '</td>' +
       '</tr>';
-    }).join('');
+    }).join(''));
   }
 
-  el('contexts-tbody').addEventListener('click', (ev) => {
+  function replaceContextRows(tbody, html) {
+    if (tbody.innerHTML === html) return;
+    const focused = tbody.ownerDocument?.activeElement;
+    const row = focused?.closest('tr[data-context-id]');
+    const id = row?.parentElement === tbody ? row.getAttribute('data-context-id') : null;
+    const action = id && focused.getAttribute('data-archive-action');
+    tbody.innerHTML = html;
+    if (!id) return;
+    const nextRow = Array.from(tbody.rows).find(row => row.getAttribute('data-context-id') === id);
+    const next = nextRow?.querySelector(action ? '[data-archive-action]' : '.link-chip');
+    (next || el('btn-context-archives')).focus({ preventScroll: true });
+  }
+
+  function contextArchiveButton(action, id) {
+    const archive = state.contextArchive;
+    const busy = archive?.pending.has(id);
+    return '<button type="button" data-archive-action="' + action + '"' +
+      (archive?.unavailable ? ' disabled' : busy ? ' aria-disabled="true" aria-busy="true"' : '') + '>' +
+      (action === 'archive' ? 'Arquivar' : 'Restaurar') + '</button>';
+  }
+
+  function renderContextArchiveView() {
+    const archive = state.contextArchive;
+    el('btn-context-archives').setAttribute('aria-pressed', String(archive.show));
+    el('active-contexts').hidden = archive.show;
+    el('filter-context-status').hidden = archive.show;
+    el('filter-context-search').hidden = archive.show;
+    el('context-archives').hidden = !archive.show;
+    const selected = state.contextHistory.id;
+    el('context-executions').hidden = !selected || Boolean(archive.entries?.has(selected)) !== archive.show;
+    if (!archive.entries) {
+      if (archive.unavailable) replaceContextRows(el('context-archives-tbody'),
+        '<tr><td colspan="3" class="empty">Lista de arquivados indisponível.</td></tr>');
+      return;
+    }
+    const html = Array.from(archive.entries, ([id, at]) =>
+      '<tr class="context-row" data-context-id="' + esc(id) + '">' +
+      '<td class="mono"><button type="button" class="link-chip" aria-controls="context-executions">' + esc(id) + '</button></td>' +
+      '<td class="mono muted">' + esc(new Date(at).toLocaleString('pt-BR')) + '</td>' +
+      '<td>' + contextArchiveButton('restore', id) + '</td></tr>').join('');
+    replaceContextRows(el('context-archives-tbody'), html || '<tr><td colspan="3" class="empty">Nenhum contexto arquivado.</td></tr>');
+  }
+
+  function archiveStatus(id, message) {
+    const status = el(id);
+    status.textContent = message;
+    status.hidden = !message;
+  }
+
+  function expireContextArchiveSession() {
+    if (state.sessionExpired) return;
+    state.sessionExpired = true;
+    state.stream?.close();
+    location.replace('/logs/login?expired=1');
+  }
+
+  async function loadContextArchives() {
+    if (state.sessionExpired) return false;
+    const archive = state.contextArchive;
+    archive.request?.abort();
+    const controller = new AbortController();
+    archive.request = controller;
+    const current = () => archive.request === controller && !state.sessionExpired;
+    try {
+      const response = await fetch('/logs/context-archives', {
+        cache: 'no-store', redirect: 'error', signal: controller.signal, headers: { Accept: 'application/json' },
+      });
+      if (!current()) return false;
+      if (response.status === 401) { expireContextArchiveSession(); return false; }
+      if (!response.ok) throw new Error('archives unavailable');
+      const data = await response.json();
+      if (!current()) return false;
+      archive.entries = new Map(data.archived.map(row => [row.contextId, row.archivedAtMs]));
+      archive.unavailable = false;
+      archiveStatus('context-archives-status', '');
+      renderContextArchiveView();
+      renderContexts();
+      return true;
+    } catch {
+      if (current()) {
+        archive.unavailable = true;
+        archiveStatus('context-archives-status', 'Arquivamento indisponível. A lista de Contextos continua disponível, mas pode incluir contextos arquivados.');
+        renderContextArchiveView();
+        renderContexts();
+      }
+      return false;
+    } finally {
+      if (archive.request === controller) archive.request = null;
+    }
+  }
+
+  async function changeContextArchive(action, id) {
+    const archive = state.contextArchive;
+    if (!archive.entries || archive.unavailable || archive.pending.has(id) || state.sessionExpired) return;
+    archive.pending.add(id);
+    archiveStatus('context-archive-feedback', '');
+    renderContexts();
+    renderContextArchiveView();
+    try {
+      const response = await fetch('/logs/context-archives', {
+        method: 'POST', redirect: 'error', headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action, context_id: id }),
+      });
+      if (state.sessionExpired) return;
+      if (response.status === 401) { expireContextArchiveSession(); return; }
+      const data = await response.json();
+      if (state.sessionExpired) return;
+      if (!response.ok || data.ok !== true) {
+        archiveStatus('context-archive-feedback', id + ' — ' + (data.error || 'Falha ao alterar o arquivo.'));
+        if (response.status === 503) await loadContextArchives();
+      } else if (await loadContextArchives()) {
+        const archived = archive.entries.has(id);
+        archiveStatus('context-archive-feedback', archived === (action === 'archive')
+          ? id + (archived ? ' arquivado.' : ' restaurado.')
+          : 'O estado de ' + id + ' mudou em outra operação. Confira a lista atual.');
+      }
+    } catch {
+      if (!state.sessionExpired) {
+        archiveStatus('context-archive-feedback', 'Não foi possível confirmar a alteração de ' + id + '.');
+        await loadContextArchives();
+      }
+    } finally {
+      archive.pending.delete(id);
+      if (!state.sessionExpired) {
+        renderContexts();
+        renderContextArchiveView();
+      }
+    }
+  }
+
+  function scheduleContextExecutions() {
+    const h = state.contextHistory;
+    if (!h.id || state.activeTab !== 'contexts' || state.sessionExpired || state.paused) return;
+    if (h.controller) { h.refreshAfterRequest = true; return; }
+    if (h.timer === null) h.timer = setTimeout(() => { h.timer = null; loadContextExecutions(); }, 180);
+  }
+
+  async function loadContextExecutions() {
+    const h = state.contextHistory;
+    const id = h.id;
+    if (!id || state.sessionExpired || state.activeTab !== 'contexts') return;
+    if (h.controller) { h.refreshAfterRequest = true; return; }
+    const controller = new AbortController();
+    h.controller = controller;
+    const status = el('context-executions-status');
+    const body = el('context-executions-body');
+    const current = () => h.id === id && h.controller === controller && !controller.signal.aborted && !state.sessionExpired;
+    try {
+      const response = await fetch('/logs/context-executions?context_id=' + encodeURIComponent(id), {
+        signal: controller.signal, cache: 'no-store', headers: { Accept: 'application/json' },
+      });
+      if (!current()) return;
+      if (response.status === 401) {
+        body.replaceChildren();
+        state.sessionExpired = true;
+        state.stream?.close();
+        location.replace('/logs/login?expired=1');
+        return;
+      }
+      if (!response.ok) throw new Error('history unavailable');
+      const data = await response.json();
+      if (!current()) return;
+      const rows = [...data.running, ...data.completed];
+      body.innerHTML = rows.map((row) => '<tr><td class="mono">' + esc(fmtTime(row.finishedAtMs ?? row.startedAtMs)) + '</td>' +
+        '<td class="mono">' + esc(row.tool) + '</td><td>' + esc(row.status) + '</td><td>' + esc(row.outcome ?? '—') + '</td>' +
+        '<td class="mono">' + (row.durationMs === undefined ? '—' : esc(row.durationMs) + ' ms') + '</td></tr>').join('');
+      status.textContent = rows.length ? '' : 'Nenhuma execução retida para este contexto.';
+    } catch {
+      if (current()) {
+        body.replaceChildren();
+        status.textContent = 'Não foi possível carregar as execuções. Use Atualizar para tentar de novo.';
+      }
+    } finally {
+      if (h.controller === controller) {
+        h.controller = null;
+        if (h.refreshAfterRequest) { h.refreshAfterRequest = false; scheduleContextExecutions(); }
+      }
+    }
+  }
+
+  el('contexts-tbody').addEventListener('click', selectContextRow);
+  el('context-archives-tbody').addEventListener('click', selectContextRow);
+  function selectContextRow(ev) {
     const row = ev.target.closest('tr.context-row');
     if (!row) return;
     const contextId = row.getAttribute('data-context-id');
     if (!contextId) return;
-    el('filter-search').value = contextId;
-    renderTransactions();
-    switchTab('transactions');
+    const action = ev.target.closest('button[data-archive-action]')?.getAttribute('data-archive-action');
+    if (action) {
+      changeContextArchive(action, contextId);
+      return;
+    }
+    if (contextId === 'sem_contexto') {
+      el('filter-search').value = contextId;
+      renderTransactions();
+      switchTab('transactions');
+      return;
+    }
+    const h = state.contextHistory;
+    if (h.timer !== null) clearTimeout(h.timer);
+    h.controller?.abort();
+    Object.assign(h, { id: contextId, timer: null, controller: null, refreshAfterRequest: false });
+    renderContextArchiveView();
+    el('context-executions-id').textContent = contextId;
+    el('context-executions-body').replaceChildren();
+    el('context-executions-status').textContent = 'Carregando execuções…';
+    loadContextExecutions();
+  }
+  el('btn-context-archives').addEventListener('click', () => {
+    state.contextArchive.show = !state.contextArchive.show;
+    renderContextArchiveView();
   });
+  el('btn-context-archives-refresh').addEventListener('click', loadContextArchives);
+  el('btn-context-executions-refresh').addEventListener('click', loadContextExecutions);
 
   function matchesFilter(tx) {
     const cat = el('filter-category').value;
@@ -3631,19 +4349,39 @@ function renderLogsDashboardHtml(): string {
       '</div>';
     }).join('');
 
+    const calls = c.callOutcomes;
+    const fraction = (count, total) => count + ' / ' + total;
+    const failureRate = (counts) => counts.calls ? 100 * counts.toolFailures / counts.calls : 0;
+    const processRows = (results, denominator) => [
+      ['Código zero / ' + denominator, fraction(results.success, results.calls)],
+      ['Código não zero / ' + denominator, fraction(results.nonzero, results.calls)],
+      ['Timeout / ' + denominator, fraction(results.timeout, results.calls)],
+      ['Em curso / encerrado / limite de saída', results.running + ' / ' + results.killed + ' / ' + results.outputLimit + ' de ' + results.calls],
+      ['Sem resultado de processo / ' + denominator, fraction(results.unobserved, results.calls)],
+    ];
+    const pollWait = c.polling.wait;
+    const knownPollWaits = pollWait.defaulted + pollWait.explicitShort + pollWait.explicitLong;
+    const duration = pollWait.responseDurationMs;
     const cards = [
       {
-        title: 'Confiabilidade Global',
-        meta: 'Meta >= 99.0%',
-        ok: c.reliability.successRatePct >= 99.0,
-        mainVal: c.reliability.successRatePct.toFixed(2) + '%',
-        delta: b ? renderDeltaBadge(c.reliability.successRatePct, b.reliability.successRatePct, ' p.p.', true) : '',
+        title: 'Resultado das chamadas MCP',
+        meta: 'Amostra de chamadas registradas',
+        ok: calls.toolFailures === 0,
+        mainVal: calls.calls ? failureRate(calls).toFixed(2) + '% de falhas' : 'Sem amostra',
+        delta: calls.calls && b?.callOutcomes.calls ? renderDeltaBadge(failureRate(calls), failureRate(b.callOutcomes), ' p.p.', false) : '',
         rows: [
-          ['Total de chamadas / Erros', c.reliability.totalCalls + ' / ' + c.reliability.totalErrors + ' (' + c.reliability.errorRatePct + '%)'],
-          ['Saidas de comando nao zero', c.diagnostics.errorBreakdown.commandNonzeroExit + ' resultado(s) classificados como falha operacional'],
-          ['Baseline (' + (b ? b.windowKey : 'n/a') + ')', b ? (b.reliability.successRatePct.toFixed(2) + '% (' + b.reliability.totalErrors + ' erros em ' + b.reliability.totalCalls + ')') : '-'],
-          ['Latencia media global', c.latency.avgGlobalMs + ' ms'],
+          ['Falhas de ferramenta / chamadas', fraction(calls.toolFailures, calls.calls)],
+          ['Recusas esperadas / chamadas', fraction(calls.expectedRefusals, calls.calls)],
+          ['Chamadas atendidas / chamadas', fraction(calls.handled, calls.calls)],
+          ['Falhas no comparativo', b ? fraction(b.callOutcomes.toolFailures, b.callOutcomes.calls) : '—'],
         ],
+      },
+      {
+        title: 'Resultado de start_command e run_command',
+        meta: 'Estado retornado pela chamada',
+        ok: true,
+        mainVal: c.commandResults.calls + ' chamadas',
+        rows: processRows(c.commandResults, 'chamadas'),
       },
       {
         title: 'Qualidade de Edicao (1a Tentativa)',
@@ -3658,17 +4396,21 @@ function renderLogsDashboardHtml(): string {
         ],
       },
       {
-        title: 'Eficiencia de Jobs & Polling',
-        meta: 'Wait >= 60s: >= 90%',
-        ok: c.polling.longWaitPollPct >= 90.0 && c.polling.pollErrors === 0,
-        mainVal: c.polling.longWaitPollPct.toFixed(1) + '%',
-        delta: b ? renderDeltaBadge(c.polling.longWaitPollPct, b.polling.longWaitPollPct, ' p.p.', true) : '',
+        title: 'Jobs e polling',
+        meta: 'Espera configurada ≥ 60 s',
+        ok: null,
+        mainVal: knownPollWaits ? fraction(c.polling.longWaitPolls, knownPollWaits) : 'Sem amostra',
         rows: [
-          ['Densidade de polling (polls/job)', c.polling.pollsPerJob + ' (' + c.polling.pollCommandCalls + ' polls / ' + c.polling.startCommandCalls + ' jobs)'],
-          ['Paginacao incremental (offset > 0)', c.polling.incrementalOffsetPct + '% (' + c.polling.incrementalOffsetPolls + ' calls)'],
-          ['Consultas bem-sucedidas', (c.polling.pollCommandCalls - c.polling.pollErrors) + ' / ' + c.polling.pollCommandCalls],
+          ['Padrão de 60 s / polls', fraction(pollWait.defaulted, c.polling.pollCommandCalls)],
+          ['Explícita < 60 s / ≥ 60 s', pollWait.explicitShort + ' / ' + pollWait.explicitLong],
+          ['Não aplicável / desconhecida', pollWait.notApplicable + ' / ' + pollWait.unknown],
+          ['Duração observada (p50 / p95)', duration.n ? duration.p50 + ' / ' + duration.p95 + ' ms (n=' + duration.n + ')' : 'Sem amostra'],
+          ['Paginacao incremental (offset positivo de stdout ou stderr)', c.polling.incrementalOffsetPct + '% (' + c.polling.incrementalOffsetPolls + ' calls)'],
+          ['Falhas de consulta / polls', fraction(c.polling.lookupFailures, c.polling.pollCommandCalls)],
+          ['Recusas esperadas / polls', fraction(c.polling.expectedRefusals, c.polling.pollCommandCalls)],
+          ['Consultas atendidas / polls', fraction(c.polling.jobResults.calls, c.polling.pollCommandCalls)],
           ['IDs invalidos / autocorrigidos', c.diagnostics.errorBreakdown.invalidJobId + ' / ' + c.polling.autoCorrectedJobIds],
-          ['Consultas que retornaram comando com saida nao zero', c.polling.nonzeroJobResults],
+          ...processRows(c.polling.jobResults, 'consultas atendidas'),
         ],
       },
       {
@@ -3713,11 +4455,11 @@ function renderLogsDashboardHtml(): string {
       return '<div class="kpi-scorecard">' +
         '<div class="kpi-scorecard-head">' +
           '<span class="kpi-scorecard-title">' + esc(card.title) + '</span>' +
-          '<span class="badge ' + (card.ok ? 'ok' : 'warn') + '">' + esc(card.meta) + '</span>' +
+          '<span class="badge ' + (card.ok === null ? '' : card.ok ? 'ok' : 'warn') + '">' + esc(card.meta) + '</span>' +
         '</div>' +
         '<div class="kpi-scorecard-main">' +
-          '<span class="kpi-scorecard-val" style="color:' + (card.ok ? 'var(--ok)' : 'var(--warn)') + '">' + esc(card.mainVal) + '</span>' +
-          card.delta +
+          '<span class="kpi-scorecard-val" style="color:' + (card.ok === null ? 'inherit' : card.ok ? 'var(--ok)' : 'var(--warn)') + '">' + esc(card.mainVal) + '</span>' +
+          (card.delta || '') +
         '</div>' +
         '<div class="kpi-sub-list">' +
           card.rows.map((r) => '<div class="kpi-sub-row"><span>' + esc(r[0]) + '</span><strong>' + esc(r[1]) + '</strong></div>').join('') +
@@ -3837,7 +4579,7 @@ function renderLogsDashboardHtml(): string {
 
   setInterval(renewMonitorSession, 12 * 60 * 60 * 1000);
   setInterval(() => {
-    if (!state.paused) renderContexts();
+    if (!state.paused && state.activeTab === 'contexts') renderContexts();
   }, 1000);
 
   syncAlertConfigUi();
@@ -3864,8 +4606,9 @@ function renderLogsDashboardHtml(): string {
     es.addEventListener('snapshot', (ev) => {
       const snap = JSON.parse(ev.data);
       state.serverStartedAt = snap.server?.startedAt ? Date.parse(snap.server.startedAt) : Date.now();
-          state.contexts.clear();
-          for (const context of snap.contexts || []) state.contexts.set(context.contextId, context);
+      applyContextFrame(snap);
+      if (state.activeTab === 'contexts' || state.contextArchive.entries) loadContextArchives();
+      scheduleContextExecutions();
       state.sessions.clear();
       for (const s of snap.sessions || []) state.sessions.set(s.sessionId, s);
       state.transactions = snap.transactions || [];
@@ -3885,18 +4628,19 @@ function renderLogsDashboardHtml(): string {
       }
       tickWatchdog();
       if (!state.paused) {
-            renderContexts();
+        if (state.activeTab === 'contexts') renderContexts();
         renderSessions();
         renderTransactions();
       }
     });
 
+    es.addEventListener('context-archives', () => {
+      if (state.activeTab === 'contexts' || state.contextArchive.entries) loadContextArchives();
+    });
+
     es.addEventListener('session', (ev) => {
       const data = JSON.parse(ev.data);
-          if (Array.isArray(data.contexts)) {
-            state.contexts.clear();
-            for (const context of data.contexts) state.contexts.set(context.contextId, context);
-          }
+      applyContextFrame(data);
       if (data.session) state.sessions.set(data.session.sessionId, data.session);
       if (alertCfg.scope === 'all') {
         watchdog.lastTxTimeMs = Date.now();
@@ -3907,19 +4651,17 @@ function renderLogsDashboardHtml(): string {
       }
       updateKpis(data.stats);
       tickWatchdog();
-          if (!state.paused) {
-            renderContexts();
-            renderSessions();
-          }
+      if (!state.paused) {
+        if (state.activeTab === 'contexts') renderContexts();
+        renderSessions();
+      }
     });
 
     es.addEventListener('transaction', (ev) => {
       const data = JSON.parse(ev.data);
-          if (Array.isArray(data.contexts)) {
-            state.contexts.clear();
-            for (const context of data.contexts) state.contexts.set(context.contextId, context);
-          }
+      applyContextFrame(data);
       const tx = data.transaction;
+      if (data.historyChanged?.includes(state.contextHistory.id)) scheduleContextExecutions();
       if (tx) {
         syncToolFilter(tx.tool);
         if (state.txById.has(tx.id)) {
@@ -3937,7 +4679,7 @@ function renderLogsDashboardHtml(): string {
       updateKpis(data.stats);
       tickWatchdog();
       if (!state.paused) {
-            renderContexts();
+        if (state.activeTab === 'contexts') renderContexts();
         renderTransactions();
         if (tx?.category === 'tool_call' && tx.status !== 'running' && (state.activeTab === 'kpis' || Date.now() - state.lastKpiFetchMs > 5000)) {
           fetchKpis();

@@ -23,7 +23,7 @@ O catálogo normal na versão `1.5.7` expõe **18 ferramentas**. O catálogo é 
 | `run_command` | Shell síncrono | Sim | Comandos rápidos (< 15-30s) como `git diff` detalhado e linters rápidos (com auto-promoção para background job em `agy --print` longos). |
 | `read_command_output` | Leitura de artefato | Não | Paginar saídas grandes das ferramentas que retornam `artifact_id`, incluindo `read_files`. |
 | `start_command` | Shell assíncrono | Sim | Iniciar comandos longos (> 15-30s: builds, suítes E2E/Playwright, deploys, subagentes CLI) com coalescência automática de comandos idênticos em execução. |
-| `poll_command` | Shell assíncrono | Não (exceto `kill=true`) | Consultar status/stdout incremental (`offset=next_offset`), com fallback para job único ativo ou recém-concluído não consultado, ou encerrar job iniciado por `start_command`. |
+| `poll_command` | Shell assíncrono | Não (exceto `kill=true`) | Acompanhar um job em execução, recuperar sua saída incremental (`stdout` e `stderr`) ou encerrá-lo. |
 
 ---
 
@@ -33,14 +33,25 @@ Para minimizar latência, evitar timeouts de proxy (Cloudflare/HTTP ~100s) e red
 
 | Necessidade do Agente | Ferramenta Recomendada | Anti-padrão (Evitar) |
 |---|---|---|
+| Verificar a implementação de um módulo no ChatGPT | Confirme objetivo, repositório, alvo, ref quando aplicável e `context_id`. Use `git_overview` para branch/commit, `search_code` para localizar evidências, `read_file` para um arquivo ou `read_files` para vários arquivos/faixas. | Pedir `run_id` ou mudar o contexto entre chamadas da mesma tarefa |
 | Descobrir onde estão arquivos por nome, extensão ou caminho | `find_files` (ex.: `pattern='sidebar'`, `pattern='*.spec.ts'`) ou `list_directory(max_depth=3)` | `run_command` com `find`, `ls -R` ou `search_code` procurando nome de arquivo |
 | Procurar onde uma função, componente, rota ou string é usada | `search_code` (com `path` do projeto e `fixed_strings=true` quando literal) | `run_command` com `grep -rn` ou `rg` via bash |
 | Ler 2 ou mais arquivos relacionados (ex.: `package.json` + `tsconfig.json` + rotas) | `read_files` (até 20 arquivos em paralelo) | Múltiplas chamadas sequenciais a `read_file` ou `cat`/`head`/`sed` via `run_command` |
 | Aplicar vários ajustes no mesmo arquivo | `multi_edit_file` (atômico: se um bloco falhar, nada é salvo) | Várias chamadas seguidas a `edit_file` no mesmo arquivo |
-| Rodar build pesado, `npm install`, `playwright test`, pipelines `&&` ou subagentes CLI (`agy`) (> 15-30s) | `start_command` + `poll_command` (usando `offset=next_offset`) | `run_command` com comando longo ou `nohup ... > /tmp/log 2>&1 &` manual |
+| Rodar build pesado, `npm install`, `playwright test`, pipelines `&&` ou subagentes CLI (`agy`) (> 15-30s) | `start_command` para iniciar e `poll_command` para acompanhar enquanto o status for `running` | `run_command` com comando longo ou `nohup ... > /tmp/log 2>&1 &` manual |
 | Inspecionar screenshot ou evidência visual | `read_image` | Converter imagem para `base64` via `run_command` |
 
 ---
+
+### Contexto obrigatório em todas as ferramentas
+
+Em cada `tools/call`, informe `arguments.context_id`, inclusive em consultas, comandos, `poll_command`, leitura de saídas, alterações e ferramentas do piloto. A regra vale para OAuth e token estático, mesmo se a sessão já tiver contexto. O ID deve ser opaco, sem segredos, fornecido ou confirmado pelo usuário e reutilizado durante a tarefa. Use de 1 a 128 caracteres ASCII após aparar espaços: comece por letra ou dígito, seguido apenas de letras, dígitos ou `._~-`. `sem_contexto` é reservado.
+
+Se ainda não houver ID confirmado, pergunte no mesmo turno: “Qual é o context_id desta tarefa?”. Aguarde a resposta; não invente um ID, não repita a chamada sem ele nem contorne por outra ferramenta. Se a resposta for `CONTEXT_REQUIRED` / `ASK_USER_FOR_CONTEXT`, a ferramenta não executou. Retome a mesma operação, mudando apenas o necessário para incluir o ID. Se a sessão tiver um contexto vinculado, a chamada ainda precisa enviar explicitamente aquele mesmo ID.
+
+As descrições em `tools/list` orientam o uso. O schema aceita a omissão somente para que o servidor possa devolver a recusa com instruções. OAuth e operações de protocolo que não invocam ferramentas (`initialize`, `tools/list`, ping e encerramento) não passam por essa guarda; isso não concede acesso a nenhuma ferramenta. `context_id` não autentica o chat, não muda permissões e não cria reserva. Nenhuma ferramenta geral exige `run_id`; o fluxo legado permanece apenas no piloto dedicado.
+
+Exemplo de argumentos de `poll_command`: `{ "job_id": "<job_id retornado>", "wait_ms": 60000, "context_id": "tarefa-api-42" }`. Use o mesmo `context_id` que foi enviado a `start_command`. Veja também [consulta direta e piloto de execução](./PILOTO-EXECUCAO.md#consulta-direta-no-oauth-compartilhado).
 
 ## Convenções de path
 
@@ -156,7 +167,7 @@ Entradas:
 Comportamento:
 
 - Lê todos os arquivos em paralelo (aplicando a mesma proteção contra binários e limite `MCP_MAX_TEXT_FILE_BYTES` de `read_file`);
-- Se um dos arquivos não existir ou falhar, retorna `status: error` apenas naquele item sem abortar a leitura dos demais;
+- Se uma leitura falhar, a seção daquele item retorna `status: error`. O sucesso da chamada é agregado. Use as seções válidas e recupere só o item com falha, mantendo sua faixa de leitura quando aplicável.
 - Cada seção identifica o arquivo e a faixa lida. Quando souber as linhas, envie `offset` e `limit`.
 - Em lotes acima de 30 mil caracteres, cada seção recebe espaço na prévia. Para recuperar a parte omitida da seção, use `read_command_output` com o `artifact_id` do lote e o `offset` e `limit` indicados. O artefato preserva as seções na ordem do pedido. Para ler além da faixa original, use a paginação do arquivo.
 
@@ -191,7 +202,7 @@ Entradas:
 Comportamento:
 
 - Todas as edições são validadas e aplicadas em memória;
-- Se qualquer item de `edits` falhar (texto não encontrado ou múltiplas ocorrências sem `replace_all=true`), **nenhuma alteração é gravada no disco** e o erro indica exatamente o índice da edição (`Edicao #N`) com o mesmo diagnóstico contextual de linhas de `edit_file`;
+- Se qualquer item de `edits` falhar, **nenhuma alteração é gravada no disco**. O erro indica os blocos com falha pelo número e apresenta o diagnóstico contextual disponível. Use a dica para corrigir cada falha se ela for suficiente. Caso contrário, releia apenas as linhas afetadas. Reenvie o lote completo corrigido, incluindo os blocos validados.
 - Usa substituição literal segura (sequências como `$&` ou `$$` em `new_string` nunca são interpretadas como padrões especiais de `String.prototype.replace`).
 
 ---
@@ -262,8 +273,8 @@ Entradas:
 
 Comportamento:
 
-- Se o comando terminar dentro de `wait_ms` (retornando no exato milissegundo em que o processo encerrar), já devolve `status: completed` e o resultado completo;
-- Se continuar rodando, devolve `job_id`, `status: running`, `process_alive: true`, `next_offset` e um `poll_hint` adaptativo orientando o próximo `poll_command`;
+- Se o comando terminar dentro de `wait_ms`, a resposta já traz o status terminal e o resultado. Encerre ali o acompanhamento de status.
+- Se continuar rodando, a resposta inclui `job_id`, `status: running`, `process_alive: true`, `next_offset`, `next_stderr_offset` quando houver `stderr` e um `poll_hint` adaptativo para o próximo `poll_command`.
 - Finaliza imediatamente após o `exit` do processo `/bin/bash -c` (com janela de drenagem de `250ms` para pipes), mesmo que processos netos em background herdem descritores `stdout`/`stderr`;
 - Salva o estado do job em `MCP_JOB_STORE_DIR` para consulta após reiniciar o serviço. Jobs concluídos têm retenção de até 12 horas. Ao ultrapassar 500 jobs em memória, o servidor remove primeiro os concluídos mais antigos.
 
@@ -277,14 +288,16 @@ Entradas:
 
 | Campo | Tipo | Padrão | Limite |
 |---|---|---:|---:|
-| `job_id` | UUID | obrigatório | — |
+| `job_id` | UUID | Envie o ID retornado por `start_command`. Se omitido, a ferramenta pode resolver um único job ativo ou recém-concluído e ainda não consultado. | — |
 | `wait_ms` | inteiro | `60000` | `0` a `180000` |
 | `offset` | inteiro | `0` | >= 0 |
 | `stderr_offset` | inteiro | automático | >= 0 |
 | `kill` | boolean | `false` | — |
 
-**Dicas críticas de performance (`offset=next_offset`, `wait_ms` longo e compactação de `gh run watch`)**:
-- Ao acompanhar um job que ainda está `running`, passe `offset` igual ao `next_offset` retornado na chamada anterior e `wait_ms` entre `60000` e `180000` (use `120000` a `180000` para `agy`, `vitest`, `playwright`, `gh run watch` e builds longos — se o processo concluir antes, `poll_command` retorna imediatamente). Isso lê **apenas o `stdout` e o `stderr` novos** produzidos desde a última consulta, evitando reenviar logs acumulados a cada poll;
+**Acompanhamento e saída incremental**
+
+- Para acompanhar o status, chame `poll_command` só enquanto a última resposta indicar `running`. Envie o `job_id` retornado por `start_command` e use os cursores da resposta anterior, `offset=next_offset` para `stdout` e `stderr_offset=next_stderr_offset` para `stderr` quando esse cursor estiver presente.
+- Use `wait_ms` de `60000` a `180000`, ou de `120000` a `180000` para `agy`, `vitest`, `playwright`, `gh run watch` e builds longos. A consulta pode retornar antes se o processo concluir. Um status terminal de `start_command` ou `poll_command` encerra o acompanhamento de status. A saída ainda pode ser recuperada posteriormente quando necessário.
 - **Inspeção automática de arquivos redirecionados (`> /caminho/arquivo`) e detecção de `stream-json`**: quando o comando redireciona `stdout`/`stderr` para arquivos no disco (ex.: `agy ... > stream.jsonl 2> stderr.log`), `start_command` e `poll_command` informam automaticamente `redirected_output_files` (com tamanho atualizado em bytes), `redirected_output_preview` (cauda recente do arquivo) e `stream_json_status: result_ready` assim que um evento final `{"event":"result"}` é gravado, liberando o `poll_command` antecipadamente sem aguardar o fim do timeout;
 - Saídas repetitivas de `gh run watch` (`Refreshing run status every ... seconds`) têm seus frames intermediários automaticamente colapsados para preservar apenas o snapshot mais recente sem alterar `next_offset`.
 
@@ -324,8 +337,8 @@ Exclui arquivo ou diretório (`path`, `recursive` padrão `false`). Operação i
 
 ### 2. Realizar alterações seguras em código
 1. Leia o trecho exato com `read_file` ou `read_files`;
-2. Agrupe mudanças independentes conhecidas com `multi_edit_file` e contexto único em cada bloco. Em caso de falha, releia o trecho indicado e reenvie o lote completo. Use `edit_file` quando a próxima edição depender do resultado.
-3. Valide com `run_command` (se o typecheck/teste for rápido) ou `start_command` + `poll_command` (se o build/teste demorar mais de 15-30s).
+2. Agrupe mudanças independentes conhecidas com `multi_edit_file` e contexto único em cada bloco. Se o lote falhar, use a dica ou releia apenas as linhas afetadas e reenvie o lote completo corrigido. Use `edit_file` quando a próxima edição depender do resultado.
+3. Valide com `run_command` para checagens rápidas ou `start_command` para builds e testes longos. Acompanhe com `poll_command` enquanto o status for `running`.
 
 ### 3. Auditoria visual / UX
 1. Gere os screenshots da aplicação (ex.: Playwright);

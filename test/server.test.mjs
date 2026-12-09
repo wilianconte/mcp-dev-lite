@@ -6,6 +6,8 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { runInNewContext } from 'node:vm';
+import { McpMonitor } from '../dist/monitor.js';
 
 async function freePort() {
   return await new Promise((resolve, reject) => {
@@ -70,7 +72,7 @@ test('servidor integra auth, sessoes MCP, auditoria, proxy e OAuth PKCE', { time
   const auditPath = path.join(root, 'audit', 'audit.jsonl');
   const dataDir = path.join(root, 'data');
   await mkdir(path.dirname(auditPath), { mode: 0o700 });
-  const history = ['1.5.2', '1.5.3', '1.5.4'].map(version => JSON.stringify({
+  const history = ['1.5.3', '1.5.8', '1.5.16'].map(version => JSON.stringify({
     version, timestamp: new Date().toISOString(), event: 'mcp.tool_call', tool: 'read_file', args: {},
   }));
   await writeFile(auditPath + '.1', history.join('\n') + '\n', { mode: 0o600 });
@@ -104,7 +106,7 @@ test('servidor integra auth, sessoes MCP, auditoria, proxy e OAuth PKCE', { time
   try {
     const health = await waitForHealth(baseUrl, child);
     assert.equal(health.status, 'ok');
-    assert.equal(health.version, '1.5.7');
+    assert.equal(health.version, '1.5.17');
     assert.equal(health.tools, undefined, 'health nao deve enumerar ferramentas publicamente');
 
     const robots = await fetch(`${baseUrl}/robots.txt`, { redirect: 'manual' });
@@ -140,6 +142,39 @@ test('servidor integra auth, sessoes MCP, auditoria, proxy e OAuth PKCE', { time
     );
     assert.equal(missingContext.response.status, 400);
     assert.match(missingContext.text, /context/i);
+    assert.equal(missingContext.body.id, 2);
+    assert.equal(missingContext.body.error.code, -32602);
+    assert.equal(missingContext.body.error.message, 'Identificador de contexto obrigatorio.');
+    assert.equal(missingContext.body.error.data.code, 'CONTEXT_REQUIRED');
+    assert.equal(missingContext.body.error.data.action, 'CONFIGURE_INITIALIZE_CONTEXT');
+    assert.match(missingContext.body.error.data.guidance, /transporte do cliente MCP.*initialize.*X-MCP-Context-Id.*_meta/);
+
+    const invalidContextId = 'fixture-invalido:sem-eco';
+    const invalidContext = await mcpPost(
+      baseUrl,
+      staticToken,
+      { jsonrpc: '2.0', id: 3, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'invalid-context', version: '1' } } },
+      undefined,
+      { 'x-mcp-context-id': invalidContextId },
+    );
+    assert.equal(invalidContext.response.status, 400);
+    assert.equal(invalidContext.body.error.code, -32602);
+    assert.equal(invalidContext.body.error.message, 'Identificador de contexto invalido.');
+    assert.equal(invalidContext.body.error.data.code, 'CONTEXT_INVALID');
+    assert.equal(invalidContext.body.error.data.action, 'CORRECT_TRANSPORT_CONTEXT');
+    assert.match(invalidContext.body.error.data.guidance, /metadados do transporte MCP.*128 caracteres/);
+    assert.ok(!invalidContext.text.includes(invalidContextId));
+
+    const reservedContext = await mcpPost(
+      baseUrl,
+      staticToken,
+      { jsonrpc: '2.0', id: 9, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'reserved-context', version: '1' } } },
+      undefined,
+      { 'x-mcp-context-id': 'sem_contexto' },
+    );
+    assert.equal(reservedContext.response.status, 400);
+    assert.equal(reservedContext.body.error.data.code, 'CONTEXT_INVALID');
+    assert.match(reservedContext.body.error.data.guidance, /sem_contexto.*reservado/);
 
     const oversized = await fetch(`${baseUrl}/mcp`, {
       method: 'POST',
@@ -174,6 +209,12 @@ test('servidor integra auth, sessoes MCP, auditoria, proxy e OAuth PKCE', { time
     );
     assert.equal(conflictingContext.response.status, 400);
     assert.match(conflictingContext.text, /context/i);
+    assert.equal(conflictingContext.body.error.code, -32602);
+    assert.equal(conflictingContext.body.error.message, 'O identificador de contexto nao corresponde a sessao MCP.');
+    assert.equal(conflictingContext.body.error.data.code, 'CONTEXT_MISMATCH');
+    assert.equal(conflictingContext.body.error.data.action, 'REOPEN_SESSION_WITH_CONTEXT');
+    assert.match(conflictingContext.body.error.data.guidance, /reabra a sessão MCP.*initialize.*Não tente reatribuir/);
+    assert.doesNotMatch(conflictingContext.text, /chat-context-other|chat-context-static/);
 
     const listed = await mcpPost(baseUrl, staticToken, { jsonrpc: '2.0', id: 4, method: 'tools/list', params: {} }, sessionId);
     assert.equal(listed.response.status, 200, listed.text);
@@ -183,7 +224,7 @@ test('servidor integra auth, sessoes MCP, auditoria, proxy e OAuth PKCE', { time
     const called = await mcpPost(
       baseUrl,
       staticToken,
-      { jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'list_directory', arguments: { path: root, limit: 2 } } },
+      { jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'list_directory', arguments: { path: root, limit: 2, context_id: 'chat-context-static' } } },
       sessionId,
     );
     assert.equal(called.response.status, 200, called.text);
@@ -274,6 +315,15 @@ test('servidor integra auth, sessoes MCP, auditoria, proxy e OAuth PKCE', { time
     );
     assert.equal(oauthInitialized.response.status, 200, oauthInitialized.text);
     assert.ok(oauthInitialized.response.headers.get('mcp-session-id'));
+    const crossSession = await mcpPost(
+      baseUrl,
+      tokens.access_token,
+      { jsonrpc: '2.0', id: 6, method: 'tools/list', params: {} },
+      sessionId,
+      { 'x-mcp-context-id': invalidContextId },
+    );
+    assert.equal(crossSession.response.status, 403);
+    assert.deepEqual(crossSession.body.error, { code: -32001, message: 'Sessao nao autorizada.' });
 
     const refreshedResponse = await fetch(`${baseUrl}/token`, {
       method: 'POST',
@@ -314,6 +364,7 @@ test('servidor integra auth, sessoes MCP, auditoria, proxy e OAuth PKCE', { time
       { jsonrpc: '2.0', id: 6, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'revoked-test', version: '1' }, _meta: { 'com.criaelo/mcp-context-id': 'chat-context-revoked' } } },
     );
     assert.equal(revokedUse.response.status, 401, 'access token revogado nao pode acessar /mcp');
+    assert.equal(revokedUse.body.error.data, undefined);
 
     // Validacao do painel /logs (HTML), /logs/api (JSON) e /logs/stream (SSE em tempo real).
     const anonymousLogsRes = await fetch(`${baseUrl}/logs`, {
@@ -399,6 +450,29 @@ test('servidor integra auth, sessoes MCP, auditoria, proxy e OAuth PKCE', { time
     assert.match(logsHtml, /id="tab-btn-alerts"/);
     assert.match(logsHtml, /id="tab-panel-alerts"/);
     assert.match(logsHtml, /id="tab-btn-contexts"/);
+    // Execute the served renderer with real monitor snapshots and its DOM sinks stubbed.
+    const renderScript = logsHtml.match(/  function contextStatusClass\(status\) \{[\s\S]+?\n  (?=el\('contexts-tbody'\)\.addEventListener)/)?.[0];
+    assert.ok(renderScript, 'script de filtro e render do painel');
+    const directMonitor = new McpMonitor(1);
+    directMonitor.registerSession({ sessionId: 'direct', clientId: 'client', authType: 'oauth' });
+    const pending = directMonitor.startToolCall({ sessionId: 'direct', contextId: 'modulo-fixture', tool: 'read_file', args: {} });
+    const state = { contexts: new Map() };
+    const nodes = { 'filter-context-status': { value: 'executando' }, 'filter-context-search': { value: '' }, 'context-count-badge': {}, 'context-coverage': {}, 'contexts-tbody': {} };
+    const render = () => {
+      runInNewContext(`${renderScript}\napplyContextFrame(frame); renderContexts();`, {
+        state, frame: directMonitor.getSnapshot(), el: (id) => nodes[id], esc: String,
+        fmtTime: () => '-', fmtMmSs: String, performance,
+      }, { timeout: 500 });
+    };
+    render();
+    assert.equal(state.contexts.get('modulo-fixture').status, 'executando');
+    assert.equal(state.contexts.get('modulo-fixture').activeSessionCount, 0);
+    assert.match(nodes['contexts-tbody'].innerHTML, /data-context-id="modulo-fixture".*context-running/);
+    assert.equal(nodes['context-count-badge'].textContent, 1);
+    directMonitor.finishToolCall(pending, {});
+    render();
+    assert.doesNotMatch(nodes['contexts-tbody'].innerHTML, /modulo-fixture/);
+    assert.equal(nodes['context-count-badge'].textContent, 0);
     assert.match(logsHtml, /id="tab-panel-contexts"/);
     assert.match(logsHtml, /id="contexts-tbody"/);
     assert.match(logsHtml, /data-tab="contexts"/);
@@ -413,10 +487,10 @@ test('servidor integra auth, sessoes MCP, auditoria, proxy e OAuth PKCE', { time
     assert.equal(kpisRes.status, 200);
     const kpiReport = await kpisRes.json();
     assert.equal(kpiReport.currentVersion, health.version);
-    assert.equal(kpiReport.windowKey, 'v1.5.7');
-    assert.equal(kpiReport.compareKey, 'v1.5.6');
-    assert.deepEqual(Object.keys(kpiReport.versionCounts), ['1.5.7', '1.5.6', '1.5.4']);
-    assert.equal(kpiReport.baseline.reliability.totalCalls, 0);
+    assert.equal(kpiReport.windowKey, 'v1.5.17');
+    assert.equal(kpiReport.compareKey, 'v1.5.16');
+    assert.deepEqual(Object.keys(kpiReport.versionCounts), ['1.5.17', '1.5.16', '1.5.15']);
+    assert.equal(kpiReport.baseline.reliability.totalCalls, 1);
     assert.doesNotMatch(logsHtml, /option value="v1\.5\.1"/);
     assert.equal(await readFile(auditPath + '.1', 'utf8'), history.slice(2).join('\n') + '\n');
     assert.ok(kpiReport.current.reliability.totalCalls >= 1);
@@ -491,7 +565,7 @@ test('servidor integra auth, sessoes MCP, auditoria, proxy e OAuth PKCE', { time
     await mcpPost(
       baseUrl,
       staticToken,
-      { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'make_directory', arguments: { path: path.join(root, 'sse-dir') } } },
+      { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'make_directory', arguments: { path: path.join(root, 'sse-dir'), context_id: 'chat-context-static' } } },
       sessionId,
     );
 

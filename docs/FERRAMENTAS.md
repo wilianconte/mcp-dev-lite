@@ -154,7 +154,7 @@ Use o modo por caracteres para JSON minificado, bundles, logs com linhas muito l
 
 ### `git_overview`
 
-Passe `path` com um worktree ou subdiretório. O JSON inclui `root`, `branch` (nulo em HEAD destacado), `head` (nulo antes do primeiro commit), `counts`, `files` e `omitted`. Cada arquivo inclui `path` relativo à raiz e os códigos Git `index` e `worktree`. Renomeações incluem `previous_path`. Conflitos e arquivos não rastreados têm contagens próprias. `limit` aceita de 1 a 500 caminhos (padrão 50). `diff_summary=true` acrescenta as estatísticas curtas do índice e da árvore de trabalho.
+Passe `path` com um worktree ou subdiretório. O JSON inclui `root`, `branch` (nulo em HEAD destacado), `head` (nulo antes do primeiro commit), `upstream`, `ahead_behind` (`{ ahead, behind }` quando houver upstream), `counts`, `files` e `omitted`. Cada arquivo inclui `path` relativo à raiz e os códigos Git `index` e `worktree`. Renomeações incluem `previous_path`. Conflitos e arquivos não rastreados têm contagens próprias. `limit` aceita de 1 a 500 caminhos (padrão 50). `diff_summary=true` acrescenta as estatísticas curtas do índice e da árvore de trabalho, e `recent_commits` (`0..20`) inclui os commits mais recentes do HEAD (`oid`, `short_oid`, `subject`). Se `path` não for um repositório Git, a mensagem de erro sugere subdiretórios imediatos que contêm `.git`.
 
 ### `read_files`
 

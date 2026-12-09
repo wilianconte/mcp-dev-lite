@@ -66,6 +66,8 @@ export interface ToolResultSummary {
   exit_code?: number | string;
   job_status?: string;
   job_outcome?: ToolOutcome;
+  next_offset?: number;
+  next_stderr_offset?: number;
   artifact_id?: string;
   timed_out?: boolean;
   preview?: string;
@@ -92,6 +94,8 @@ export function summarizeToolResult(result: CallToolResult, includePreview = fal
   let compactedWatchFrames: number | undefined;
   let exitCode: number | string | undefined;
   let jobStatus: string | undefined;
+  let nextOffset: number | undefined;
+  let nextStderrOffset: number | undefined;
   let timedOut = false;
   const contentTypes: string[] = [];
   const textSnippets: string[] = [];
@@ -124,6 +128,18 @@ export function summarizeToolResult(result: CallToolResult, includePreview = fal
         const statusMatch = header.match(/^status:\s*(running|completed|timed_out|output_limit|killed)\b/m);
         if (statusMatch) {
           jobStatus = statusMatch[1];
+        }
+      }
+      if (nextOffset === undefined) {
+        const nextOffMatch = header.match(/^next_offset:\s*(\d+)\b/m);
+        if (nextOffMatch) {
+          nextOffset = Number(nextOffMatch[1]);
+        }
+      }
+      if (nextStderrOffset === undefined) {
+        const nextErrMatch = header.match(/^next_stderr_offset:\s*(\d+)\b/m);
+        if (nextErrMatch) {
+          nextStderrOffset = Number(nextErrMatch[1]);
         }
       }
       if (exitCode === undefined) {
@@ -170,6 +186,8 @@ export function summarizeToolResult(result: CallToolResult, includePreview = fal
     ...(compactedWatchFrames !== undefined ? { compacted_watch_frames: compactedWatchFrames } : {}),
     ...(exitCode !== undefined ? { exit_code: exitCode } : {}),
     ...(jobStatus !== undefined ? { job_status: jobStatus } : {}),
+    ...(nextOffset !== undefined ? { next_offset: nextOffset } : {}),
+    ...(nextStderrOffset !== undefined ? { next_stderr_offset: nextStderrOffset } : {}),
     ...(timedOut ? { timed_out: true } : {}),
   };
   if (includePreview && textSnippets.length > 0) {

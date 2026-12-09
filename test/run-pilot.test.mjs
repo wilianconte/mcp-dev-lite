@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { McpMonitor } from '../dist/monitor.js';
+import { MCP_SERVER_VERSION } from '../dist/version.js';
 
 const DAY = 86_400_000;
 const base = Date.UTC(2026, 9, 1, 12);
@@ -94,7 +95,7 @@ test('lista incompleta é rejeitada e expurgo preserva série agregada sem recon
   setNow(base + 31 * DAY);
   const before = db.kpis('2026-10-01', '2026-10-02');
   assert.equal(before[0].day, '2026-10-01');
-  assert.equal(before[0].version, '1.5.17');
+  assert.equal(before[0].version, MCP_SERVER_VERSION);
   assert.equal(before[0].runs, 1);
   assert.equal(before[0].rejected, 1);
   assert.equal(db.retention(false).rawRuns, 1);

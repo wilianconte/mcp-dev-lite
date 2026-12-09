@@ -44,7 +44,7 @@ mcp-dev-agent  (Express + Streamable HTTP, porta 3000)
 
 | Ferramenta | O que faz |
 |---|---|
-| `git_overview` | Consulta raiz do worktree, branch, HEAD e mudanças no índice e nos arquivos locais. Aceita `diff_summary` para incluir estatísticas. |
+| `git_overview` | Consulta raiz do worktree, branch, HEAD, upstream, ahead/behind e mudanças no índice e nos arquivos locais. Aceita `diff_summary` e `recent_commits`. |
 | `stat_path` | Verifica a existência, tipo (`file`, `directory`, `symlink`, `missing`), tamanho e `mtime` de 1 a 30 caminhos em uma única chamada sem gerar erro `ENOENT` (com sugestões automáticas de nomes similares). |
 | `find_files` | Localiza caminhos de arquivos ou worktrees rapidamente por substring ou glob (`rg --files`) com poda inteligente de worktrees, fallback `--no-ignore-vcs` para `.sdd`/`.superpowers` e listagem de `matching_directories`. |
 | `search_code` | Busca código com `ripgrep` (`rg`) nativo sem subir bash, ignorando `node_modules`/`.git`/`.next`/`dist` por padrão, com auto-detecção de colchetes literais (`[ ]`) e fallback automático para texto literal se o regex for inválido. |

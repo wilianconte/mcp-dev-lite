@@ -323,11 +323,16 @@ function buildCommandEnv(cwd: string): NodeJS.ProcessEnv {
   return applyCommandEnvMode({ ...process.env, ...nonInteractiveDefaults, PATH: deduped });
 }
 
+const INTERNAL_SERVER_SECRET_KEYS = new Set(["MCP_AUTH_TOKEN", "OAUTH_APPROVAL_PASSWORD"]);
 const SENSITIVE_COMMAND_ENV_KEY = /(TOKEN|SECRET|PASSWORD|API[_-]?KEY|PRIVATE[_-]?KEY|CREDENTIAL|COOKIE|AUTH)/i;
 
 function applyCommandEnvMode(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const mode = process.env.MCP_COMMAND_ENV_MODE?.trim().toLowerCase() || "full";
-  if (mode === "full") return env;
+  if (mode === "full") {
+    return Object.fromEntries(
+      Object.entries(env).filter(([key]) => !INTERNAL_SERVER_SECRET_KEYS.has(key)),
+    );
+  }
   if (mode !== "sanitized") {
     throw new Error(`MCP_COMMAND_ENV_MODE invalido: ${mode}. Use full ou sanitized.`);
   }
@@ -563,8 +568,11 @@ async function loadPersistedJob(id: string): Promise<BackgroundJob | undefined> 
       },
     };
     if (job.status === "running" && !isProcessAlive(job.pid)) {
-      job.status = "completed";
-      job.exitCode = job.exitCode ?? "0 (recovered_after_restart)";
+      job.status = "killed";
+      job.exitCode = job.exitCode ?? "unknown_after_restart";
+      job.errorMessage =
+        job.errorMessage ??
+        "Processo encerrou fora da supervisao durante reinicio do servidor; codigo de saida desconhecido — revalide o resultado.";
       job.finishedAtMs = job.finishedAtMs ?? Date.now();
       await persistJobSnapshot(job);
     }
@@ -849,8 +857,11 @@ function waitForJob(job: BackgroundJob, waitMs: number): Promise<void> {
     if (job.recoveredFromDisk) {
       livenessInterval = setInterval(() => {
         if (!isProcessAlive(job.pid)) {
-          job.status = "completed";
-          job.exitCode = job.exitCode ?? "0 (recovered_after_restart)";
+          job.status = "killed";
+          job.exitCode = job.exitCode ?? "unknown_after_restart";
+          job.errorMessage =
+            job.errorMessage ??
+            "Processo encerrou fora da supervisao durante reinicio do servidor; codigo de saida desconhecido — revalide o resultado.";
           job.finishedAtMs = job.finishedAtMs ?? Date.now();
           void persistJobSnapshot(job);
           onDone();
@@ -1148,7 +1159,7 @@ async function formatJobResult(
     streamJsonStatus,
     job.status === "running"
       ? `poll_hint: passe ${offsetHint} e wait_ms=${suggestedWaitMs} (ate 180000) no proximo poll_command (job_id="${job.id}") para ler apenas novas linhas de stdout/stderr sem polling excessivo`
-      : "",
+      : "poll_complete: true (status terminal — nao chame poll_command novamente para aguardar status)",
     job.maxBufferExceeded
       ? `output_limit_exceeded: true (MCP_COMMAND_MAX_BUFFER_BYTES=${configuredPositiveNumber("MCP_COMMAND_MAX_BUFFER_BYTES", DEFAULT_COMMAND_MAX_BUFFER_BYTES)})`
       : "",
@@ -1330,13 +1341,16 @@ async function commandResult(fullOutput: string, sections?: string[]): Promise<C
   if (fullOutput.length <= MAX_PREVIEW_CHARS) return textResult(fullOutput);
   const artifact = await storeTextArtifact(fullOutput);
   const preview = sections ? batchPreview(sections) : previewText(fullOutput).text;
+  const footerHint = sections
+    ? "Previa parcial de read_files: NAO releia arquivos truncados com read_file; use read_command_output com artifact_id e o offset/limit indicado na secao."
+    : "Use read_command_output com artifact_id e offset para ler qualquer trecho sem perda.";
   const result = textResult(
     `${preview}\n\n` +
       `[saida completa preservada]\n` +
       `artifact_id: ${artifact.id}\n` +
       `total_chars: ${artifact.chars}\n` +
       `total_bytes: ${artifact.bytes}\n` +
-      `Use read_command_output com artifact_id e offset para ler qualquer trecho sem perda.`,
+      footerHint,
   );
   result._meta = { artifact_id: artifact.id };
   return result;
@@ -2609,6 +2623,7 @@ export const tools: ToolDef[] = [
     title: "Executar comando",
     description:
       "Executa um comando de shell curto (<30s) na VM (bash), como git diff detalhado, gh pr view ou scripts rapidos. " +
+      "Node/npm/npx (NVM) da VM ja estao ativos no PATH automaticamente (nao prefixe /.nvm/versions/node manualmente). " +
       "IMPORTANTE: (1) Para buscar texto/regex em arquivos, use SEMPRE search_code; para localizar arquivos por nome/glob, use SEMPRE find_files. " +
       "(2) Para ler arquivos, prefira read_file (1 arquivo) ou read_files (2 a 20 arquivos) em vez de cat/head/tail/sed. " +
       "(3) Para comandos demorados (>30s como builds, testes, deploys, npm install, gh run watch, pipelines encadeados com && ou invocacao de subagentes CLI como agy), use start_command e consulte o status com poll_command so enquanto estiver running. " +
@@ -2724,6 +2739,7 @@ export const tools: ToolDef[] = [
     title: "Iniciar comando em background",
     description:
       "Inicia um comando de shell (bash) em background com job_id e aguarda opcionalmente wait_ms (padrao 10000ms, max 120000ms). " +
+      "Node/npm/npx (NVM) da VM ja estao ativos no PATH automaticamente (nao prefixe /.nvm/versions/node manualmente). " +
       "Use SEMPRE para builds, deploys, suites de teste (Playwright, Vitest), gh run watch (prefira 'gh run watch <id> --interval 15'), pipelines encadeados (lint && build && test) ou invocacao de subagentes CLI (agy) sem travar a chamada HTTP. " +
       "Consulte o status com poll_command so enquanto o ultimo status for running. Passe o job_id retornado, offset=next_offset e stderr_offset=next_stderr_offset quando presente, usando os cursores da resposta anterior. " +
       "No poll_command, use wait_ms=60000..180000 (120000..180000 para agy, vitest, playwright, gh run watch e builds longos). Um status terminal de start_command ou poll_command encerra as consultas de status. Voce ainda pode recuperar a saida depois, se necessario.",
@@ -3071,7 +3087,8 @@ export const tools: ToolDef[] = [
 
       const ignoreArgs = buildSearchIgnoreGlobs(target, globs);
       const earlyStopLines = (maxResults + 100) * Math.max(1, contextLines * 2 + 2);
-      const buildRgArgs = (useFixedStrings: boolean): string[] => {
+      const autoMultiline = pattern.includes("\n");
+      const buildRgArgs = (useFixedStrings: boolean, useMultiline = autoMultiline): string[] => {
         const rgArgs: string[] = [
           "--line-number",
           "--with-filename",
@@ -3082,6 +3099,7 @@ export const tools: ToolDef[] = [
         if (maxDepth !== undefined) {
           rgArgs.push(`--max-depth=${maxDepth}`);
         }
+        if (useMultiline) rgArgs.push("--multiline");
         if (useFixedStrings) rgArgs.push("--fixed-strings");
         if (caseSensitive === true) rgArgs.push("--case-sensitive");
         else if (caseSensitive === false) rgArgs.push("--ignore-case");
@@ -3102,11 +3120,18 @@ export const tools: ToolDef[] = [
 
       let execution = await executeRipgrep(buildRgArgs(fixedStrings), os.homedir(), 30_000, earlyStopLines);
       let usedFallbackFixedStrings = false;
+      let usedMultiline = autoMultiline;
+
+      // Se o pattern contem '\n' escapado e o ripgrep rejeitou sem --multiline, reexecuta com --multiline.
+      if (!fixedStrings && !usedMultiline && execution.exitCode === 2 && /the literal "\\n" is not allowed in a regex/i.test(execution.stderr)) {
+        execution = await executeRipgrep(buildRgArgs(false, true), os.homedir(), 30_000, earlyStopLines);
+        usedMultiline = true;
+      }
 
       // Se o agente esqueceu fixed_strings=true ao buscar codigo com parenteses/chaves (ex.: "Inter(", "icons: {"),
       // faz fallback automatico para --fixed-strings em vez de falhar com regex parse error.
       if (!fixedStrings && execution.exitCode === 2 && /regex parse error/i.test(execution.stderr)) {
-        execution = await executeRipgrep(buildRgArgs(true), os.homedir(), 30_000, earlyStopLines);
+        execution = await executeRipgrep(buildRgArgs(true, usedMultiline), os.homedir(), 30_000, earlyStopLines);
         usedFallbackFixedStrings = true;
       }
 
@@ -3116,7 +3141,9 @@ export const tools: ToolDef[] = [
           ? "fixed_strings_auto (colchetes literais detectados automaticamente)"
           : fixedStrings
             ? "fixed_strings"
-            : "regex";
+            : usedMultiline
+              ? "regex_multiline"
+              : "regex";
 
       // No ripgrep, exit code 1 sem stderr significa apenas "nenhuma ocorrencia encontrada".
       if (execution.exitCode === 1 && !execution.stderr.trim()) {
@@ -3526,7 +3553,8 @@ export const tools: ToolDef[] = [
             const updatedNormalized = `${content.slice(0, normalized.index)}${replacementStr}${content.slice(normalized.index + normalized.length)}`;
             await fs.writeFile(target, updatedNormalized, "utf8");
             invalidateFileCache(target);
-            return textResult(`Arquivo editado: ${target} (1 substituicao(oes)).`);
+            const editedLine = countLines(content.slice(0, normalized.index));
+            return textResult(`Arquivo editado: ${target} (1 substituicao(oes), linha ~${editedLine}, ${countLines(updatedNormalized)} linhas no arquivo).`);
           }
           if (newStr.trim().length >= 15 && countOccurrences(content, newStr).count === 1) {
             return textResult(`Arquivo editado: ${target} (0 substituicoes — new_string ja estava aplicado de forma idempotente).`);
@@ -3558,7 +3586,8 @@ export const tools: ToolDef[] = [
         : `${content.slice(0, firstIndex)}${newStr}${content.slice(firstIndex + oldStr.length)}`;
       await fs.writeFile(target, updated, "utf8");
       invalidateFileCache(target);
-      return textResult(`Arquivo editado: ${target} (${replaceAll ? occurrences : 1} substituicao(oes)).`);
+      const editedLine = countLines(content.slice(0, firstIndex));
+      return textResult(`Arquivo editado: ${target} (${replaceAll ? occurrences : 1} substituicao(oes), linha ~${editedLine}, ${countLines(updated)} linhas no arquivo).`);
     },
   },
 
@@ -3724,7 +3753,7 @@ export const tools: ToolDef[] = [
       await fs.writeFile(target, updated, "utf8");
       invalidateFileCache(target);
       return textResult(
-        `Arquivo editado: ${target} (${edits.length} bloco(s) aplicados, ${totalReplacements} substituicao(oes) no total).`,
+        `Arquivo editado: ${target} (${edits.length} bloco(s) aplicados, ${totalReplacements} substituicao(oes) no total, ${countLines(updated)} linhas no arquivo).`,
       );
     },
   },
@@ -3733,14 +3762,20 @@ export const tools: ToolDef[] = [
     name: "git_overview",
     title: "Inspecionar worktree Git",
     annotations: { readOnlyHint: true },
-    description: "Consulta a raiz, branch, HEAD e arquivos staged, unstaged, untracked ou em conflito. limit limita os caminhos e preserva as contagens totais. diff_summary inclui estatisticas curtas do diff.",
+    description: "Consulta a raiz, branch, HEAD, upstream, ahead/behind e arquivos staged, unstaged, untracked ou em conflito. limit limita os caminhos e preserva as contagens totais. diff_summary inclui estatisticas curtas do diff e recent_commits inclui os ultimos commits do HEAD.",
     schema: {
       path: z.string().min(1).describe("Diretorio do worktree ou subdiretorio."),
       limit: z.number().int().min(1).max(500).optional().describe("Maximo de caminhos retornados. Padrao: 50."),
       diff_summary: z.boolean().optional().describe("Incluir git diff --shortstat do indice e da arvore de trabalho."),
+      recent_commits: z.number().int().min(0).max(20).optional().describe("Quantidade opcional de commits recentes do HEAD a incluir (0 a 20). Padrao: 0."),
     },
     handler: async (args) => {
-      const overview = await gitOverview(resolvePath(args.path as string), (args.limit as number | undefined) ?? 50, args.diff_summary === true);
+      const overview = await gitOverview(
+        resolvePath(args.path as string),
+        (args.limit as number | undefined) ?? 50,
+        args.diff_summary === true,
+        (args.recent_commits as number | undefined) ?? 0,
+      );
       return commandResult(JSON.stringify(overview, null, 2));
     },
   },

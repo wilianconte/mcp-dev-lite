@@ -33,6 +33,6 @@ Quando uma mudança de código alterar comportamento, atualize o documento propr
 
 ## Estado atual resumido
 
-A versão do código é `1.5.7`. O modo normal expõe 18 ferramentas; o piloto oferece três ferramentas de escopo restrito no mesmo endpoint OAuth ou em uma instância exclusiva. O projeto usa Node.js 20+, TypeScript em modo estrito, Express, o SDK oficial do Model Context Protocol e transporte Streamable HTTP. O painel agrupa sessões e transações por identificador de contexto do chat.
+A versão do código é `1.5.18`. O modo normal expõe 18 ferramentas gerais com `context_id` explícito; o piloto de execução opera em instância dedicada com escopo restrito. O projeto usa Node.js 20+ (22.13+ no piloto SQLite), TypeScript em modo estrito, Express, o SDK oficial do Model Context Protocol e transporte Streamable HTTP. O painel agrupa sessões e execuções por identificador de contexto, com suporte a arquivamento.
 
 O servidor aceita autenticação por token estático e OAuth 2.1, mantém sessões MCP em memória e permite execução arbitrária de shell e acesso irrestrito ao filesystem do usuário do processo. Essa autonomia é intencional e deve ser tratada como uma fronteira de segurança crítica.

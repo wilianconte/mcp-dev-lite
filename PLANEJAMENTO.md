@@ -2,7 +2,7 @@
 
 O objetivo original — disponibilizar por MCP capacidades de desenvolvimento da VM para clientes autorizados — está implementado.
 
-A versão atual do código é `1.5.5`. Na próxima revisão, compare o uso de `git_overview`, as releituras após prévias parciais e as edições consecutivas do mesmo arquivo com a amostra da 1.5.4. A identificação de contexto por chat e o acompanhamento agregado no painel foram incorporados nesta versão.
+A versão atual do código é `1.5.18`. A identificação explícita de contexto por chamada (`arguments.context_id`), o histórico e arquivamento por contexto no painel, a calibração de aderência ao cursor de polling e o enriquecimento de `git_overview` com upstream/ahead-behind e commits recentes estão incorporados nesta versão.
 
 ## Próximas prioridades
 

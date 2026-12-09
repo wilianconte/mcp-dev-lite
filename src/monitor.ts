@@ -32,8 +32,8 @@ const CONTEXT_OUTCOMES = new Set<ToolOutcome>([
 const CURRENT_KPI_WINDOW = `v${MCP_SERVER_VERSION}`;
 const BASELINE_KPI_WINDOW = `v${previousVersion}`;
 const historicalKpiPeriods = new Map(Array.from(releasePeriods).filter(([v]) => !configuredExpiredVersions.has(v)));
-// Defaults checked against src/tools.ts in f198b22, 8b0e916, e1013fe, b3df999 and a6da389 respectively.
-const HISTORICAL_POLL_DEFAULTS = new Map([["1.4.6", 60_000], ["1.5.13", 60_000], ["1.5.14", 60_000], ["1.5.15", 60_000], ["1.5.16", 60_000]]);
+// Defaults checked against src/tools.ts in f198b22, 8b0e916, e1013fe, b3df999, a6da389 and b929f72 respectively.
+const HISTORICAL_POLL_DEFAULTS = new Map([["1.4.6", 60_000], ["1.5.13", 60_000], ["1.5.14", 60_000], ["1.5.15", 60_000], ["1.5.16", 60_000], ["1.5.17", 60_000]]);
 const HANDLED_POLL_OUTCOMES = new Set<unknown>(["success", "running", "command_nonzero_exit", "timeout", "killed", "output_limit"]);
 
 type PollWaitSource = "defaulted" | "explicitShort" | "explicitLong" | "notApplicable" | "unknown";
@@ -70,7 +70,10 @@ export interface KpiCallEntry {
   batchCount?: number;
   pollWaitSource?: PollWaitSource;
   pollResponseDurationMs?: number;
+  pollKill?: boolean;
   hasIncrementalOffset?: boolean;
+  nextOffset?: number;
+  nextStderrOffset?: number;
   autoCorrectedJobId?: boolean;
   compactedFrames?: number;
   timedOut?: boolean;
@@ -168,6 +171,9 @@ export interface KpiWindowMetrics {
     wait: PollWaitCoverage;
     incrementalOffsetPolls: number;
     incrementalOffsetPct: number;
+    cursorAlignedPolls: number;
+    cursorComparablePolls: number;
+    cursorAlignedPct: number;
     autoCorrectedJobIds: number;
     compactedWatchFrames: number;
   };
@@ -338,8 +344,17 @@ function buildKpiEntryFromAudit(parsed: Record<string, unknown>): KpiCallEntry |
   const pollWait = tool === "poll_command" ? pollWaitSource(auditedArgs, resultObj, rawError, version) : undefined;
   const pollResponseDurationMs = pollWait !== undefined && pollWait !== "notApplicable" && pollWait !== "unknown" &&
     typeof parsed.duration_ms === "number" && Number.isFinite(parsed.duration_ms) && parsed.duration_ms >= 0 ? parsed.duration_ms : undefined;
+  const pollKill = tool === "poll_command" ? args.kill === true : undefined;
   const hasIncrementalOffset =
     tool === "poll_command" ? Number(args.offset) > 0 || Number(args.stderr_offset) > 0 : undefined;
+  const nextOffset =
+    isCommandTool(tool) && typeof resultObj?.next_offset === "number" && Number.isSafeInteger(resultObj.next_offset)
+      ? resultObj.next_offset
+      : undefined;
+  const nextStderrOffset =
+    isCommandTool(tool) && typeof resultObj?.next_stderr_offset === "number" && Number.isSafeInteger(resultObj.next_stderr_offset)
+      ? resultObj.next_stderr_offset
+      : undefined;
   const autoCorrectedJobId = Boolean(resultObj?.job_id_autocorrected_from);
   const compactedFrames =
     typeof resultObj?.compacted_watch_frames === "number" ? resultObj.compacted_watch_frames : undefined;
@@ -377,7 +392,10 @@ function buildKpiEntryFromAudit(parsed: Record<string, unknown>): KpiCallEntry |
     ...(batchCount !== undefined ? { batchCount } : {}),
     ...(pollWait !== undefined ? { pollWaitSource: pollWait } : {}),
     ...(pollResponseDurationMs !== undefined ? { pollResponseDurationMs } : {}),
+    ...(pollKill ? { pollKill: true } : {}),
     ...(hasIncrementalOffset !== undefined ? { hasIncrementalOffset } : {}),
+    ...(nextOffset !== undefined ? { nextOffset } : {}),
+    ...(nextStderrOffset !== undefined ? { nextStderrOffset } : {}),
     ...(autoCorrectedJobId ? { autoCorrectedJobId: true } : {}),
     ...(compactedFrames ? { compactedFrames } : {}),
     ...(timedOut ? { timedOut: true } : {}),
@@ -507,9 +525,12 @@ function computeKpiWindowMetrics(entries: KpiCallEntry[], windowKey: string, win
   const pollWait: Record<PollWaitSource, number> = { defaulted: 0, explicitShort: 0, explicitLong: 0, notApplicable: 0, unknown: 0 };
   const pollResponseDurations: number[] = [];
   let incrementalOffsetPolls = 0;
+  let cursorAlignedPolls = 0;
+  let cursorComparablePolls = 0;
   let autoCorrectedJobIds = 0;
   let compactedWatchFrames = 0;
   const startedJobIds = new Set<string>();
+  const lastJobCursorByJobId = new Map<string, { nextOffset: number; nextStderrOffset: number }>();
 
   let runCommandCalls = 0;
   let manualNvmCalls = 0;
@@ -623,7 +644,12 @@ function computeKpiWindowMetrics(entries: KpiCallEntry[], windowKey: string, win
     } else if (e.tool === "start_command") {
       startCommandCalls += 1;
       countProcessResult(commandResults, e.observedProcessOutcome);
-      if (e.jobId) startedJobIds.add(e.jobId);
+      if (e.jobId) {
+        startedJobIds.add(e.jobId);
+        if (e.nextOffset !== undefined) {
+          lastJobCursorByJobId.set(e.jobId, { nextOffset: e.nextOffset, nextStderrOffset: e.nextStderrOffset ?? 0 });
+        }
+      }
       if (e.manualNvmPath) manualNvmCalls += 1;
       if (e.compactedFrames) compactedWatchFrames += e.compactedFrames;
     } else if (e.tool === "poll_command") {
@@ -633,6 +659,21 @@ function computeKpiWindowMetrics(entries: KpiCallEntry[], windowKey: string, win
         if (e.expectedRefusal) pollRefusals += 1;
       } else {
         countProcessResult(pollJobResults, e.observedProcessOutcome);
+        if (!e.pollKill) {
+          if (e.hasIncrementalOffset) {
+            cursorComparablePolls += 1;
+            cursorAlignedPolls += 1;
+          } else if (e.jobId && lastJobCursorByJobId.has(e.jobId)) {
+            cursorComparablePolls += 1;
+            const prevCursor = lastJobCursorByJobId.get(e.jobId)!;
+            if (prevCursor.nextOffset === 0 && prevCursor.nextStderrOffset === 0) {
+              cursorAlignedPolls += 1;
+            }
+          }
+        }
+        if (e.jobId && e.nextOffset !== undefined) {
+          lastJobCursorByJobId.set(e.jobId, { nextOffset: e.nextOffset, nextStderrOffset: e.nextStderrOffset ?? 0 });
+        }
       }
       if (e.jobOutcome === "command_nonzero_exit") nonzeroJobResults += 1;
       pollWait[e.pollWaitSource ?? "unknown"] += 1;
@@ -704,6 +745,7 @@ function computeKpiWindowMetrics(entries: KpiCallEntry[], windowKey: string, win
   const longWaitPollPct = knownPollWaits > 0 ? round1((longWaitPolls / knownPollWaits) * 100) : 0;
   pollResponseDurations.sort((a, b) => a - b);
   const incrementalOffsetPct = pollCommandCalls > 0 ? round1((incrementalOffsetPolls / pollCommandCalls) * 100) : 0;
+  const cursorAlignedPct = cursorComparablePolls > 0 ? round1((cursorAlignedPolls / cursorComparablePolls) * 100) : 0;
 
   const commandCallsTotal = runCommandCalls + startCommandCalls;
   const manualNvmRatePct = commandCallsTotal > 0 ? round2((manualNvmCalls / commandCallsTotal) * 100) : 0;
@@ -847,6 +889,9 @@ function computeKpiWindowMetrics(entries: KpiCallEntry[], windowKey: string, win
       },
       incrementalOffsetPolls,
       incrementalOffsetPct,
+      cursorAlignedPolls,
+      cursorComparablePolls,
+      cursorAlignedPct,
       autoCorrectedJobIds,
       compactedWatchFrames,
     },
@@ -4406,6 +4451,7 @@ function renderLogsDashboardHtml(): string {
           ['Não aplicável / desconhecida', pollWait.notApplicable + ' / ' + pollWait.unknown],
           ['Duração observada (p50 / p95)', duration.n ? duration.p50 + ' / ' + duration.p95 + ' ms (n=' + duration.n + ')' : 'Sem amostra'],
           ['Paginacao incremental (offset positivo de stdout ou stderr)', c.polling.incrementalOffsetPct + '% (' + c.polling.incrementalOffsetPolls + ' calls)'],
+          ['Aderencia ao cursor (inclui next_offset=0 legitimo)', c.polling.cursorComparablePolls ? fraction(c.polling.cursorAlignedPolls, c.polling.cursorComparablePolls) : 'Sem amostra'],
           ['Falhas de consulta / polls', fraction(c.polling.lookupFailures, c.polling.pollCommandCalls)],
           ['Recusas esperadas / polls', fraction(c.polling.expectedRefusals, c.polling.pollCommandCalls)],
           ['Consultas atendidas / polls', fraction(c.polling.jobResults.calls, c.polling.pollCommandCalls)],

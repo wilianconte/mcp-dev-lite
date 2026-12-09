@@ -461,6 +461,14 @@ async function checkMonitorAuth(req: Request, res: Response): Promise<AuthContex
   if (cookieId) monitorCookieSessions.delete(cookieId);
 
   if (pilot) {
+    console.warn(`[auth] 401 ${req.method} ${req.path} | header ${rawHeader ? "presente" : "AUSENTE"}`);
+    monitor.recordEvent({
+      category: "auth",
+      event: "auth.failed",
+      status: "error",
+      remoteIp: req.ip,
+      error: `401 ${req.method} ${req.path} (${rawHeader ? "credencial rejeitada" : "sem header Authorization"})`,
+    });
     res.status(401).json({ error: "Painel do piloto requer login separado do OAuth do conector." });
     return null;
   }
